@@ -9,6 +9,7 @@ use sqlx::{Connection, Executor, PgConnection};
 const SCHEMA_FINGERPRINTS: &[(i32, &str)] = &[
     (2, "67a518f5b1d4d8236dc62a7ea1b089c9"),
     (3, "67a518f5b1d4d8236dc62a7ea1b089c9"),
+    (4, "4da5b087e6bad32682e5aa8b32231450"),
 ];
 
 fn command(dsn: &str, action: &str) -> Command {

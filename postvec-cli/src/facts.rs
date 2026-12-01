@@ -300,6 +300,8 @@ pub struct RegistryEntryFacts {
     /// The vector space `model` resolves in, once the worker has seen it.
     #[serde(default)]
     pub space: Option<String>,
+    #[serde(default = "default_primary")]
+    pub is_primary: bool,
     pub dim: i32,
     pub state: String,
     pub pending_jobs: i64,
@@ -326,6 +328,10 @@ pub struct RegistryEntryFacts {
     /// `None` for a column-mode entry.
     #[serde(default)]
     pub destination: Option<String>,
+}
+
+fn default_primary() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

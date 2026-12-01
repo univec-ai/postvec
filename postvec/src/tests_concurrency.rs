@@ -225,6 +225,98 @@ mod tests {
         .get(0)
     }
 
+    #[pg_test]
+    fn ab_registration_serializes_with_migration_in_both_orders() {
+        let fx = Fixture::new("cc_ab");
+        let mut owner = fx.session();
+        setup_entry(&mut owner, "cc_ab", "", "");
+        owner
+            .batch_execute(
+                "INSERT INTO postvec.models (name,model_type,target_model,target_dim,raw)
+             VALUES ('cc_b','embed','cc_b',3,'{}')
+             ON CONFLICT (name) DO NOTHING",
+            )
+            .unwrap();
+        let migrate = "SELECT postvec.migrate('cc_ab','body','cc_b',strategy=>'reembed')";
+        let add = "SELECT postvec.add_model('cc_ab','body','cc_b','second_vec',fill=>'embed')";
+        for (first, second, expected) in
+            [(migrate, add, "abort"), (add, migrate, "multiple entries")]
+        {
+            owner.batch_execute("BEGIN").unwrap();
+            let id: i64 = owner.query_one(first, &[]).unwrap().get(0);
+            let mut other = fx.session();
+            let pid = backend_pid(&mut other);
+            let run = std::thread::spawn(move || other.query_one(second, &[]));
+            wait_until_blocked(pid);
+            owner.batch_execute("COMMIT").unwrap();
+            let error = err_text(run.join().unwrap().unwrap_err());
+            assert!(error.contains(expected), "{error}");
+            if first == migrate {
+                owner
+                    .query_one("SELECT postvec.migration_abort($1)", &[&id])
+                    .unwrap();
+            }
+        }
+        fx.cleanup();
+    }
+
+    #[pg_test]
+    fn ab_promote_can_run_while_a_writer_is_open() {
+        let fx = Fixture::new("cc_ab_promote");
+        let mut holder = fx.session();
+        setup_entry(&mut holder, "cc_ab_promote", "", "");
+        holder.batch_execute(
+            "INSERT INTO postvec.models (name,model_type,target_dim,raw)
+                VALUES ('cc_promote_b','embed',3,'{}') ON CONFLICT (name) DO NOTHING;
+             SELECT postvec.add_model('cc_ab_promote','body','cc_promote_b','second_vec',fill=>'embed');
+             UPDATE postvec.registry SET backfill_mode='done' WHERE model='cc_promote_b';
+             INSERT INTO cc_ab_promote(body) VALUES (NULL);"
+        ).unwrap();
+        holder
+            .batch_execute("BEGIN; UPDATE cc_ab_promote SET body = 'open write'")
+            .unwrap();
+        let mut promoter = fx.session();
+        promoter.batch_execute(
+            "SET lock_timeout = '1s'; SELECT postvec.promote('cc_ab_promote','body','cc_promote_b')"
+        ).unwrap();
+        holder.batch_execute("COMMIT").unwrap();
+        fx.cleanup();
+    }
+
+    #[pg_test]
+    fn ab_migration_preflight_allows_source_writes() {
+        let fx = Fixture::new("cc_ab_preflight");
+        let mut holder = fx.session();
+        setup_entry(&mut holder, "cc_ab_preflight", "", "");
+        holder.batch_execute(
+            "INSERT INTO postvec.models (name,model_type,target_model,target_dim,raw)
+                VALUES ('cc_preflight_b','embed','cc_preflight_b',3,'{}') ON CONFLICT (name) DO NOTHING;
+             BEGIN; LOCK TABLE postvec.models IN ACCESS EXCLUSIVE MODE"
+        ).unwrap();
+        let mut migration = fx.session();
+        let pid = backend_pid(&mut migration);
+        let run = std::thread::spawn(move || {
+            migration.query_one(
+                "SELECT postvec.migrate('cc_ab_preflight','body','cc_preflight_b',strategy=>'reembed')", &[],
+            )
+        });
+        wait_until_blocked(pid);
+        let lock: String = holder
+            .query_one(
+                "SELECT mode FROM pg_locks WHERE pid=$1 AND relation='cc_ab_preflight'::regclass
+                AND mode='ShareUpdateExclusiveLock' AND granted",
+                &[&pid],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(lock, "ShareUpdateExclusiveLock");
+        let mut writer = fx.session();
+        writer.batch_execute("SET lock_timeout='1s'; INSERT INTO cc_ab_preflight(body) VALUES ('write during preflight')").unwrap();
+        holder.batch_execute("COMMIT").unwrap();
+        run.join().unwrap().unwrap();
+        fx.cleanup();
+    }
+
     /// A refresh holds only ACCESS SHARE on the source: registry row locks
     /// (set_format, migrate) and writers do not stall it, and an in-flight
     /// disable() makes it wait, revalidate and leave no stats behind.

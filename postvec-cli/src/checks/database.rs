@@ -93,8 +93,15 @@ pub fn routes(
                 )
             });
         let label = format!(
-            "{}.{} (space {space:?})",
-            entry.relation, entry.source_column
+            "{}.{} ({} model {:?}, space {space:?})",
+            entry.relation,
+            entry.source_column,
+            if entry.is_primary {
+                "primary"
+            } else {
+                "challenger"
+            },
+            entry.model
         );
         if let Some(route) = route {
             if route.target_dim.is_some_and(|d| d != entry.dim as u32) {
@@ -610,7 +617,7 @@ fn queue_dead(input: &DatabaseInput<'_>, scope: &str) -> CheckResult {
     .with_fix(
         "inspect postvec.jobs_dead; a permanent failure (for example TARGET_RESTRICTED) needs \
          a configuration change first, then re-drive with SELECT \
-         postvec.retry_dead('schema.table', 'column')",
+         postvec.retry_dead('schema.table', 'column'). For an A/B source, use postvec.retry_dead_model('schema.table', 'column', 'model_name')",
     )
 }
 
@@ -715,6 +722,10 @@ fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<Check
             broken.push(json!({
                 "relation": entry.relation,
                 "source_column": entry.source_column,
+                "model": entry.model,
+                "registry_id": entry.registry_id,
+                "is_primary": entry.is_primary,
+                "vector_column": entry.vector_column,
                 "problems": problems,
             }));
         }
@@ -727,6 +738,16 @@ fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<Check
                 "{} enabled column(s), all with their table, columns and triggers intact",
                 input.facts.registry.len()
             ),
+        )
+        .with_evidence(
+            json!({"entries": input.facts.registry.iter().map(|entry| json!({
+            "registry_id": entry.registry_id,
+            "relation": entry.relation,
+            "source_column": entry.source_column,
+            "vector_column": entry.vector_column,
+            "model": entry.model,
+            "is_primary": entry.is_primary,
+        })).collect::<Vec<_>>()}),
         )
     } else {
         CheckResult::fail(
@@ -1017,6 +1038,7 @@ mod tests {
             vector_column: "body_semantic".into(),
             model: "baai-bge-m3".into(),
             space: None,
+            is_primary: true,
             dim: 1024,
             state: if active { "active" } else { "disabled" }.into(),
             pending_jobs: 0,

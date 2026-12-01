@@ -20,6 +20,9 @@ role's `search_path` resolves the name before the function body runs.
 |---|---|
 | `enable(relation, column_name, model, vector_column DEFAULT NULL, fts_config DEFAULT 'pg_catalog.english', create_fts_index DEFAULT false, backfill DEFAULT true, distance DEFAULT 'cosine', trigger_mode DEFAULT 'statement', index_mode DEFAULT 'manual', backfill_mode DEFAULT 'queue', format DEFAULT NULL, chunking DEFAULT 'none', chunk_size DEFAULT NULL, chunk_overlap DEFAULT NULL, destination DEFAULT NULL, if_not_exists DEFAULT false)` | `bigint` registry id |
 | `adopt(relation, column_name, vector_column, model, sync DEFAULT true, backfill DEFAULT 'missing', backfill_mode DEFAULT 'queue', distance DEFAULT 'cosine', trigger_mode DEFAULT 'statement', fts_config DEFAULT 'pg_catalog.english', create_fts_index DEFAULT false, format DEFAULT NULL, index_mode DEFAULT 'manual', if_not_exists DEFAULT false)` | `bigint` registry id |
+| `add_model(relation, column_name, model, vector_column, fill DEFAULT 'convert', index_mode DEFAULT 'manual')` | `bigint` challenger registry ID |
+| `promote(relation, column_name, model)` | `void`; sets the default model used by search() and search_with_vector() |
+| `compare(relation, column_name, queries text[], model_b, model_a DEFAULT NULL, limit_n DEFAULT 10, filter DEFAULT NULL)` | Query ordinal and text, overlap@k and both ordered key lists |
 | `set_format(relation, column_name, format)` | `void` |
 | `disable(relation, column_name, drop_column DEFAULT false, drop_destination DEFAULT false)` | `void` |
 | `uninstall(drop_columns DEFAULT false, drop_destinations DEFAULT false)` | `bigint` entries torn down; superuser |
@@ -40,6 +43,20 @@ role's `search_path` resolves the name before the function body runs.
 | `refresh_models()` | `int` |
 | `start_worker()` | `bool`; superuser. Starts this database's worker without `shared_preload_libraries`; false if one is running. A crash restarts it; a server restart re-creates it only through the preload path |
 | `version()` / `build_info()` | `text` / `jsonb` |
+
+`add_model()`, `promote()`, `compare()` and the model-specific functions below apply to the extension.
+`compare()` requires an explicit EXECUTE grant and permission to execute `search()`. See [A/B testing](/docs/guides/ab-testing).
+
+| Model-specific extension function | Returns |
+|---|---|
+| `search_model(relation, column_name, model, query, ...same options as search...)` | Same search result columns |
+| `search_with_vector_model(relation, column_name, model, query_vector, ...same options as search_with_vector...)` | Same search result columns |
+| `create_vector_index_model(relation, column_name, model)` | `void` |
+| `retry_dead_model(relation regclass, column_name, model, dead_ids bigint[] DEFAULT NULL)` | `bigint` dead rows consumed |
+| `disable_model(relation, column_name, model, drop_column DEFAULT false, drop_destination DEFAULT false)` | `void` |
+
+The model-specific functions also require EXECUTE permission on the corresponding original function.
+Existing grants and revocations on the original SQL signatures apply after an upgrade or restore.
 
 Guides: [enable](/docs/guides/enable), [adopt](/docs/guides/adopt),
 [search](/docs/guides/search), [BM25](/docs/guides/bm25),
@@ -68,10 +85,10 @@ The extension is an untrusted cdylib; `CREATE EXTENSION` needs superuser.
 
 | Who | What |
 |---|---|
-| Table owner (or superuser) | `enable`, `adopt`, `disable`, `set_format`, `migrate`, `create_vector_index`, `retry_dead`, `refresh_lexical_stats` |
-| Superuser | `uninstall()` |
+| Table owner (or superuser) | `enable`, `adopt`, `add_model`, `promote`, `disable`, `disable_model`, `set_format`, `migrate`, `create_vector_index`, `create_vector_index_model`, `retry_dead`, `retry_dead_model`, `refresh_lexical_stats` |
 | PUBLIC | `search`, `search_with_vector`, `status`, `stats`, `version`, `build_info` |
-| Revoked from PUBLIC | `embed`, `convert`, `refresh_models` |
+| Roles with EXECUTE on the corresponding search function | `search_model`, `search_with_vector_model` |
+| Revoked from PUBLIC | `compare`, `embed`, `convert`, `refresh_models` |
 | Superuser only | `uninstall`, `start_worker` |
 
 Non-owner DML on an enabled table needs `USAGE` on schema `postvec` and a

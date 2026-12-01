@@ -149,6 +149,12 @@ VALUES ('m', 'embed', 'm', 3, '{}'::jsonb);
 CREATE TABLE notes (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
 SELECT postvec.enable('public.notes', 'body', 'm');
 INSERT INTO notes (body) VALUES ('first note'), ('second note'), ('third note');
+CREATE VIEW app_search AS SELECT * FROM postvec.search_with_vector('notes', 'body', ARRAY[1,2,3]::real[]);
+CREATE FUNCTION app_find(v real[]) RETURNS SETOF text LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$ SELECT pk_value FROM postvec.search_with_vector('public.notes','body',v,'first') $$;
+REVOKE EXECUTE ON FUNCTION postvec.search(text,text,text,integer,real,integer,integer,jsonb) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION postvec.search_with_vector(text,text,real[],text,integer,real,integer,integer,jsonb) FROM PUBLIC;
 
 -- A chunked entry: doc 1 already materialized (its refresh is done), doc 2
 -- left with a pending refresh, which the worker drains after the upgrade.
@@ -182,6 +188,7 @@ DIGEST_SQL="SELECT concat_ws(' ',
   (SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY postvec_chunk_id), '')) FROM docs_chunks t))"
 digest() { "${PSQL[@]}" -d upg -Atc "$DIGEST_SQL"; }
 BEFORE="$(digest)"
+"$BIN/pg_dump" -Fc -d upg -f "$WORK/previous.dump"
 PENDING_REFRESH="$("${PSQL[@]}" -d upg -Atc "SELECT count(*) FROM postvec.jobs WHERE op = 'refresh' AND pk_value = '2'")"
 [ "$PENDING_REFRESH" = 1 ] || fail "fixture: expected one pending refresh, found $PENDING_REFRESH"
 stop
@@ -228,6 +235,49 @@ for db in upg upg_empty; do
     [ "$v" = "$NEW_VERSION" ] || fail "$db is at $v after ALTER EXTENSION, expected $NEW_VERSION"
 done
 echo "    ok  ALTER EXTENSION postvec UPDATE: $PREV_VERSION -> $NEW_VERSION, every row intact"
+
+"$BIN/createdb" restored
+"$BIN/pg_restore" --exit-on-error -d restored "$WORK/previous.dump"
+[ "$("${PSQL[@]}" -d restored -Atc "SELECT count(*) FROM notes")" = 3 ] \
+    || fail "the restored backup lost its source rows"
+for ab_db in upg restored; do
+    "${PSQL[@]}" -d "$ab_db" -c "SELECT count(*) FROM app_search" >/dev/null
+    [ "$("${PSQL[@]}" -d "$ab_db" -Atc "SELECT has_function_privilege('public', 'postvec.search(text,text,text,integer,real,integer,integer,jsonb)', 'EXECUTE')")" = f ] \
+        || fail "$ab_db did not retain the narrowed search grant"
+    [ "$("${PSQL[@]}" -d "$ab_db" -Atc "SELECT bool_and(is_primary) FROM postvec.registry")" = t ] \
+        || fail "$ab_db did not designate existing entries as primary"
+    "${PSQL[@]}" -d "$ab_db" <<'SQL'
+CREATE ROLE upgrade_search_reader;
+CREATE FUNCTION app_find_model(v real[]) RETURNS SETOF text LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$ SELECT pk_value FROM postvec.search_with_vector_model('public.notes','body','m',v,'first') $$;
+GRANT SELECT ON notes TO upgrade_search_reader;
+SET ROLE upgrade_search_reader;
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM public.app_find(ARRAY[1,2,3]::real[])) <> 1
+        OR (SELECT count(*) FROM public.app_find_model(ARRAY[1,2,3]::real[])) <> 1 THEN
+        RAISE EXCEPTION 'search wrapper failed to serve its restricted caller';
+    END IF;
+    BEGIN
+        PERFORM * FROM postvec.search('notes','body','query');
+        RAISE EXCEPTION 'search bypassed the original EXECUTE revocation';
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+    BEGIN
+        PERFORM * FROM postvec.search_model('notes','body','m','query');
+        RAISE EXCEPTION 'model search bypassed the original EXECUTE revocation';
+    EXCEPTION WHEN insufficient_privilege THEN
+        NULL;
+    END;
+END $$;
+RESET ROLE;
+DROP OWNED BY upgrade_search_reader;
+DROP ROLE upgrade_search_reader;
+SQL
+done
+echo "    ok  upgrade and direct restore kept the old backup's rows, view and EXECUTE restrictions"
 
 # 3b. Versions agree: the worker resumes, heartbeats, and drains the backlog.
 for _ in $(seq 1 150); do

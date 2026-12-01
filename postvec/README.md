@@ -21,4 +21,9 @@ sudo postvec setup --database app --embedded
 postvec doctor --database app
 ```
 
+The extension's [A/B workflow](https://postvec.dev/docs/guides/ab-testing) uses
+`add_model()`, `compare()` and `promote()`. Select an entry with
+`search_model()`, `search_with_vector_model()`, `create_vector_index_model()`,
+`retry_dead_model()` or `disable_model()`.
+
 SQL reference: [postvec.dev/docs/reference/sql](https://postvec.dev/docs/reference/sql). Tests: `cd postvec && ./ci.sh`.

@@ -440,6 +440,7 @@ impl Direct {
                     vector_column: row.try_get("vector_column")?,
                     model: row.try_get("model")?,
                     space: row.try_get("space")?,
+                    is_primary: row.try_get("is_primary")?,
                     dim: row.try_get("dim")?,
                     state: row.try_get("state")?,
                     pending_jobs: row.try_get("pending_jobs")?,

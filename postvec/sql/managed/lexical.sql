@@ -212,15 +212,18 @@ BEGIN
         RAISE EXCEPTION 'postvec: must own % to refresh its lexical stats', relation
             USING ERRCODE = 'insufficient_privilege';
     END IF;
-    SELECT r.id INTO rid
-      FROM postvec.registry r
-      JOIN pg_class c ON c.oid = relation
-      JOIN pg_namespace ns ON ns.oid = c.relnamespace
-     WHERE r.table_schema = ns.nspname AND r.table_name = c.relname
-       AND r.source_column = column_name AND r.state <> 'disabled';
-    IF rid IS NULL THEN
+    FOR rid IN
+        SELECT r.id FROM postvec.registry r
+        JOIN pg_class c ON c.oid = relation
+        JOIN pg_namespace ns ON ns.oid = c.relnamespace
+        WHERE r.table_schema = ns.nspname AND r.table_name = c.relname
+          AND r.source_column = column_name AND r.state <> 'disabled'
+        ORDER BY r.id
+    LOOP
+        err := postvec._refresh_lexical_stats(rid);
+        IF err IS NOT NULL THEN RAISE EXCEPTION 'postvec: lexical stats refresh failed: %', err; END IF;
+    END LOOP;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'postvec: %.% is not enabled', relation, column_name;
     END IF;
-    err := postvec._refresh_lexical_stats(rid);
-    IF err IS NOT NULL THEN RAISE EXCEPTION 'postvec: lexical stats refresh failed: %', err; END IF;
 END $$;

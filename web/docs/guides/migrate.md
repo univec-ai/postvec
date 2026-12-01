@@ -7,7 +7,8 @@ description: In-place model migration via convert (or re-embed), finalize and ab
 
 `migrate()` converts stored vectors to a new model in place. Use it after
 the column is adopted and [search on the current space](/docs/guides/bridge)
-is working.
+is working. To evaluate the target before committing to a change,
+[run an A/B test](/docs/guides/ab-testing).
 
 The default strategy is `convert`: a local converter model or a direct
 UniVec hosted converter translates the stored vectors. On remote mode

@@ -168,6 +168,7 @@ SELECT reg.id,
        reg.vector_column,
        reg.model,
        to_jsonb(reg) ->> 'space' AS space,
+       COALESCE((to_jsonb(reg) ->> 'is_primary')::boolean, true) AS is_primary,
        reg.dim,
        reg.state,
        COALESCE(s.pending_jobs, 0)      AS pending_jobs,
@@ -226,7 +227,9 @@ SELECT reg.id,
                   AND a.attnum > 0 AND NOT a.attisdropped) AS vector_column_exists,
        (SELECT count(*)::bigint FROM pg_trigger t
          WHERE t.tgrelid = reg.rel AND NOT t.tgisinternal
-           AND t.tgname LIKE 'postvec\\_%')                 AS trigger_count,
+           AND t.tgname IN ('postvec_ins_' || reg.id, 'postvec_upd_' || reg.id,
+                            'postvec_pk_' || reg.id, 'postvec_del_' || reg.id,
+                            'postvec_trunc_' || reg.id))                 AS trigger_count,
        -- The managed chunk destination of a recursive entry (NULL for a
        -- column-mode entry, and on an older schema without the columns).
        CASE WHEN to_jsonb(reg) ->> 'destination_table' IS NOT NULL
@@ -332,9 +335,9 @@ mod tests {
     }
 
     #[test]
-    fn trigger_name_pattern_escapes_the_underscore_wildcard() {
-        // `postvec_%` unescaped would also match `postvecX...`; the registry
-        // check must not count a foreign trigger as postvec's.
-        assert!(REGISTRY_ENTRIES.contains("postvec\\_%"));
+    fn registry_trigger_names_are_scoped_to_the_entry() {
+        for kind in ["ins", "upd", "pk", "del", "trunc"] {
+            assert!(REGISTRY_ENTRIES.contains(&format!("'postvec_{kind}_' || reg.id")));
+        }
     }
 }

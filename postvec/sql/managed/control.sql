@@ -69,7 +69,7 @@ CREATE TABLE postvec.registry (
     -- exact token (names are never ownership; OIDs do not survive
     -- pg_dump/restore — comments do). Collision protection, not a secret.
     destination_token  text,
-    UNIQUE (table_schema, table_name, source_column),
+    is_primary boolean NOT NULL DEFAULT true,
     -- Column mode carries no chunk state; recursive mode carries all of it
     -- with valid geometry.
     CONSTRAINT registry_chunking_shape CHECK (
@@ -86,6 +86,13 @@ CREATE TABLE postvec.registry (
     )
 );
 GRANT SELECT ON postvec.registry TO PUBLIC;
+
+CREATE UNIQUE INDEX registry_active_column_model_key
+    ON postvec.registry (table_schema, table_name, source_column, model)
+    WHERE state <> 'disabled';
+CREATE UNIQUE INDEX registry_primary_entry_key
+    ON postvec.registry (table_schema, table_name, source_column)
+    WHERE is_primary AND state <> 'disabled';
 
 -- One active writer per physical vector target is a database invariant, not
 -- a preflight query: two concurrent adopt()/enable() calls must not

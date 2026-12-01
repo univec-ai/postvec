@@ -38,6 +38,7 @@ pub struct MigrationBatch {
     pub entry: RegistryEntry,
     /// Row text keys, in watermark order.
     pub pks: Vec<String>,
+    versions: Vec<Option<String>>,
     /// Stored vector texts (convert) or source texts (reembed), parallel to
     /// `pks`. `Err(reason)` is a row decided at read time — a rendered text
     /// over the byte ceiling — that becomes [`RowResult::Skip`] without ever
@@ -61,6 +62,20 @@ pub enum BatchRead {
 pub enum RowResult {
     Vector(Vec<f32>),
     Skip(String),
+}
+
+fn seed_source(m: &Migration, target: &RegistryEntry) -> Option<RegistryEntry> {
+    let source = RegistryEntry::load(m.seed_from()?)?;
+    (target.state == "active"
+        && source.state == "active"
+        && source.model == m.old_model
+        && source.table_schema == target.table_schema
+        && source.table_name == target.table_name
+        && source.source_column == target.source_column
+        && !source.is_recursive()
+        && !source.triggers_missing()
+        && source.missing_dependency(&[]).is_none())
+    .then_some(source)
 }
 
 /// Read the next batch for a running migration. Must run inside a
@@ -89,6 +104,38 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
         fail_migration(migration_id, &reason);
         return BatchRead::Idle;
     }
+
+    let mut versions = Vec::new();
+    let donor = if m.seed_from().is_some() {
+        crate::api::migrate::lock_rows(m.registry_id, m.id);
+        if Migration::load(m.id).is_none_or(|current| current.state != "running") {
+            return BatchRead::Idle;
+        }
+        let Some(donor) =
+            RegistryEntry::load(m.registry_id).and_then(|current| seed_source(&m, &current))
+        else {
+            fail_migration(m.id, "conversion fill source entry is unavailable");
+            return BatchRead::Idle;
+        };
+        if m.rows_total == 0 && m.last_pk.is_none() {
+            let count = Spi::get_one::<i64>(&format!(
+                "SELECT count(*) FROM {} WHERE {} IS NOT NULL AND {} IS NOT NULL",
+                donor.qualified_table(),
+                quote_ident(&donor.source_column),
+                quote_ident(&donor.vector_column),
+            ))
+            .unwrap()
+            .unwrap_or(0);
+            Spi::run_with_args(
+                "UPDATE postvec.migrations SET rows_total = $2 WHERE id = $1 AND state = 'running'",
+                &[m.id.into(), count.into()],
+            )
+            .unwrap();
+        }
+        Some(donor)
+    } else {
+        None
+    };
 
     let is_reembed = m.resolved_via["kind"] == "reembed";
 
@@ -127,12 +174,17 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
     // over-cap row contributes 0), so the driver always advances.
     let item_cap = crate::jobs::effective_item_cap();
     let budget = (crate::gucs::MAX_BATCH_TOTAL_BYTES.get() as i64).max(1);
-    let budgeted =
-        |inner_k: &str, expr: &str, from_clause: &str, where_clause: &str, order: &str| {
-            format!(
-                "SELECT k, CASE WHEN len <= {item_cap} THEN txt END AS txt, len
+    let budgeted = |inner_k: &str,
+                    expr: &str,
+                    from_clause: &str,
+                    where_clause: &str,
+                    order: &str,
+                    version: &str| {
+        format!(
+            "SELECT k, CASE WHEN len <= {item_cap} THEN txt END AS txt, len, version
                FROM (
                  SELECT {inner_k} AS k, r.txt, octet_length(r.txt)::bigint AS len,
+                        {version} AS version,
                         sum(CASE WHEN octet_length(r.txt) <= {item_cap}
                                  THEN octet_length(r.txt)::bigint ELSE 0 END)
                             OVER (ORDER BY {order}) AS cum,
@@ -145,8 +197,8 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
                ) s
               WHERE cum <= {budget}
               ORDER BY ord"
-            )
-        };
+        )
+    };
     let recursive_wm = m
         .last_pk
         .as_deref()
@@ -157,12 +209,14 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
             )
         })
         .unwrap_or_default();
-    let column_wm = m
-        .last_pk
-        .as_deref()
-        .map(|w| entry.pk_watermark_clause("", w))
-        .unwrap_or_default();
+    let column_watermark = |alias| {
+        m.last_pk
+            .as_deref()
+            .map(|w| entry.pk_watermark_clause(alias, w))
+            .unwrap_or_default()
+    };
     let rows: Vec<(String, Result<String, String>)> = if is_reembed {
+        let column_wm = column_watermark("");
         // Reembed, two-phase: phase 1 reads keys + rendered
         // LENGTHS through the octet_length-sum expression — the database
         // never builds an over-ceiling row's text to measure it. Rust admits
@@ -316,18 +370,36 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
                 &format!("FROM {qdest} c"),
                 &format!("c.{new_col} IS NULL AND c.{v} IS NOT NULL{recursive_wm}"),
                 "c.postvec_chunk_id",
+                "NULL::text",
             )
         } else {
-            let v = quote_ident(&entry.vector_column);
+            let v = quote_ident(
+                donor
+                    .as_ref()
+                    .map_or(entry.vector_column.as_str(), |d| d.vector_column.as_str()),
+            );
+            let pk = entry.pk_text_expr("t");
+            let column_wm = column_watermark("t");
+            let seed_predicate = donor.as_ref().map(|d| {
+                format!(" AND t.{src} IS NOT NULL
+                    AND NOT EXISTS (SELECT FROM postvec.jobs j WHERE j.registry_id IN ({donor},{target}) AND j.pk_value = {pk})
+                    AND NOT EXISTS (SELECT FROM postvec.jobs_dead j WHERE j.registry_id IN ({donor},{target}) AND j.pk_value = {pk})",
+                    src = quote_ident(&entry.source_column), donor = d.id, target = entry.id)
+            }).unwrap_or_default();
             budgeted(
-                &entry.pk_text_expr(""),
-                &v,
-                &format!("FROM {tbl}", tbl = entry.qualified_table()),
+                &pk,
+                &format!("t.{v}"),
+                &format!("FROM {tbl} t", tbl = entry.qualified_table()),
                 &format!(
-                    "{new_col} IS NULL AND {v} IS NOT NULL{column_wm}",
+                    "t.{new_col} IS NULL AND t.{v} IS NOT NULL{column_wm}{seed_predicate}",
                     new_col = quote_ident(&m.new_column),
                 ),
-                &entry.pk_order_expr(""),
+                &entry.pk_order_expr("t"),
+                if donor.is_some() {
+                    "t.tableoid::text || ':' || t.xmin::text || ':' || t.ctid::text"
+                } else {
+                    "NULL::text"
+                },
             )
         };
         Spi::connect(|c| {
@@ -339,6 +411,7 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
                     let k = r.get::<String>(1).unwrap().unwrap();
                     let txt = r.get::<String>(2).unwrap();
                     let len = r.get::<i64>(3).unwrap();
+                    versions.push(r.get::<String>(4).unwrap());
                     let payload = match (txt, len) {
                         (Some(t), _) => Ok(t),
                         (None, Some(l)) => Err(format!(
@@ -356,6 +429,16 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
     };
 
     if rows.is_empty() {
+        if donor.is_some() {
+            crate::api::migrate::queue_seed_gaps(entry.id);
+            Spi::run_with_args(
+                "UPDATE postvec.migrations SET state = 'done', error = NULL, finished_at = now()
+                  WHERE id = $1 AND state = 'running'",
+                &[migration_id.into()],
+            )
+            .unwrap();
+            return BatchRead::Finished;
+        }
         Spi::run_with_args(
             "UPDATE postvec.migrations
                 SET state = 'awaiting_finalize', error = NULL
@@ -375,6 +458,7 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
         migration: m,
         entry,
         pks,
+        versions,
         payloads,
         embed_call,
     }))
@@ -575,14 +659,31 @@ pub fn apply_migration_batch(batch: &MigrationBatch, results: &[RowResult]) -> M
         return none;
     }
 
+    let seed = m.seed_from().is_some();
+    if seed {
+        crate::api::migrate::lock_rows(m.registry_id, m.id);
+        if Migration::load(m.id).is_none_or(|current| current.state != "running") {
+            return none;
+        }
+        if RegistryEntry::load(m.registry_id)
+            .and_then(|current| seed_source(&m, &current))
+            .is_none()
+        {
+            fail_migration(m.id, "conversion fill source entry is unavailable");
+            return none;
+        }
+    }
+
     let mut ok_pks: Vec<String> = Vec::new();
     let mut ok_vecs: Vec<String> = Vec::new();
     let mut skipped = 0i64;
-    for (pk, res) in batch.pks.iter().zip(results.iter()) {
+    let mut versions = Vec::new();
+    for (i, (pk, res)) in batch.pks.iter().zip(results.iter()).enumerate() {
         match res {
             RowResult::Vector(v) => {
                 ok_pks.push(pk.clone());
                 ok_vecs.push(crate::registry::serialize_vector(v));
+                versions.push(batch.versions.get(i).cloned().flatten());
             }
             RowResult::Skip(reason) => {
                 skipped += 1;
@@ -605,10 +706,19 @@ pub fn apply_migration_batch(batch: &MigrationBatch, results: &[RowResult]) -> M
         } else {
             entry.pk_staging_join_clause("t", "d", "pk")
         };
+        let seed_guard = if seed {
+            format!(
+                " AND t.{} IS NOT NULL
+                AND (t.tableoid::text || ':' || t.xmin::text || ':' || t.ctid::text) = d.version",
+                quote_ident(&entry.source_column)
+            )
+        } else {
+            String::new()
+        };
         let q = format!(
             "UPDATE {tbl} t SET {new_col} = d.v::vector
-               FROM (SELECT unnest($1::text[]) AS pk, unnest($2::text[]) AS v) d
-              WHERE {predicate} AND t.{new_col} IS NULL
+               FROM (SELECT unnest($1::text[]) AS pk, unnest($2::text[]) AS v, unnest($3::text[]) AS version) d
+              WHERE {predicate} AND t.{new_col} IS NULL{seed_guard}
               RETURNING 1",
             tbl = entry.qualified_vector_table(),
             new_col = quote_ident(&m.new_column),
@@ -617,7 +727,7 @@ pub fn apply_migration_batch(batch: &MigrationBatch, results: &[RowResult]) -> M
             c.update(
                 q.as_str(),
                 None,
-                &[ok_pks.clone().into(), ok_vecs.clone().into()],
+                &[ok_pks.into(), ok_vecs.into(), versions.into()],
             )
             .unwrap()
             .len() as i64
@@ -796,7 +906,7 @@ pub fn drain_step(counters: &mut Counters) -> bool {
 #[pgrx::pg_schema]
 mod tests {
     use super::*;
-    use crate::api::migrate::test_fixtures::{docs_enabled, seed_models};
+    use crate::api::migrate::test_fixtures::{assert_ab_refuses, docs_enabled, seed_models};
     use crate::jobs::mock::MockClient;
 
     /// Drive a migration to completion the way `drain_step` does, but in the
@@ -826,6 +936,313 @@ mod tests {
             }
         }
         panic!("driver did not converge");
+    }
+
+    #[pg_test]
+    fn ab_lifecycle_embeds_and_updates_both_entries() {
+        use crate::jobs::{apply_group, claim_and_read, embed_with_bisection, split_items};
+
+        docs_enabled();
+        Spi::run("SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed')")
+            .unwrap();
+        let drain_once = || {
+            claim_and_read(64, 300.0)
+                .into_iter()
+                .map(|group| {
+                    let (nulls, embeds) = split_items(group.items);
+                    let texts = embeds.iter().map(|item| item.4.clone()).collect::<Vec<_>>();
+                    let client = MockClient::new(group.routing.dim as usize);
+                    let vectors = embed_with_bisection(
+                        &client,
+                        &group.routing.model,
+                        &Default::default(),
+                        1000,
+                        &texts,
+                    );
+                    apply_group(
+                        group.entry.id,
+                        &group.routing,
+                        &nulls,
+                        &embeds,
+                        &vectors,
+                        5,
+                        5000,
+                    )
+                    .done
+                })
+                .sum::<i64>()
+        };
+        let drain = || drain_once() + drain_once();
+        let count = |sql| Spi::get_one::<i64>(sql).unwrap().unwrap();
+        assert_eq!(crate::worker::backfill::enqueue_chunks(20, false), 4);
+        assert_eq!(drain(), 4);
+        assert_eq!(crate::worker::backfill::enqueue_chunks(20, false), 0);
+        assert_eq!(count("SELECT count(second_vec) FROM docs"), 4);
+        Spi::run("UPDATE docs SET body = 'app write' WHERE id = 1").unwrap();
+        assert_eq!(count("SELECT count(*) FROM postvec.jobs"), 2);
+        Spi::run("SELECT postvec.promote('docs','body','m2')").unwrap();
+        assert_eq!(drain(), 2);
+        assert_eq!(count("SELECT count(*) FROM docs WHERE id = 1 AND vector_dims(body_semantic) = 3 AND vector_dims(second_vec) = 4"), 1);
+
+        for (sql, expected) in [
+            ("PERFORM postvec.disable('docs','body')", "multiple entries"),
+            (
+                "PERFORM postvec.disable('docs','body',true)",
+                "multiple entries",
+            ),
+            (
+                "PERFORM postvec.disable_model('docs','body','m2')",
+                "promote another model",
+            ),
+            (
+                "PERFORM postvec.create_vector_index('docs','body')",
+                "multiple entries",
+            ),
+            (
+                "PERFORM postvec.retry_dead('docs','body')",
+                "multiple entries",
+            ),
+            (
+                "PERFORM postvec.set_format('docs','body','x $body')",
+                "settle the A/B trial",
+            ),
+            (
+                "PERFORM postvec.migrate('docs','body','m3',strategy=>'reembed')",
+                "settle the A/B trial",
+            ),
+            (
+                "PERFORM postvec.enable('docs','body','m3',vector_column=>'v3')",
+                "already enabled",
+            ),
+            (
+                "PERFORM postvec.add_model('docs','body','m2','v3',fill=>'embed')",
+                "already enabled",
+            ),
+        ] {
+            assert_ab_refuses(sql, expected);
+        }
+        Spi::run(
+            "SELECT postvec.create_vector_index_model('docs','body','m2');
+                  SELECT postvec.refresh_lexical_stats('docs','body')",
+        )
+        .unwrap();
+        assert_eq!(count("SELECT count(*) FROM postvec.lexical_stats"), 2);
+        assert_eq!(count("SELECT count(*) FROM postvec.status()"), 2);
+        Spi::run(
+            "ALTER TABLE docs ALTER COLUMN id SET GENERATED BY DEFAULT;
+            UPDATE docs SET body = 'pending' WHERE id = 1; UPDATE docs SET id = 100 WHERE id = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM postvec.jobs WHERE pk_value = '100'"),
+            2
+        );
+        drain();
+        assert_eq!(count("SELECT count(*) FROM postvec.jobs"), 0);
+        Spi::run("UPDATE docs SET body = 'queued before truncate' WHERE id = 100").unwrap();
+        assert_eq!(count("SELECT count(*) FROM postvec.jobs"), 2);
+        Spi::run("TRUNCATE docs").unwrap();
+        assert_eq!(count("SELECT count(*) FROM postvec.jobs"), 0);
+        let primary = crate::registry::search_entry("public", "docs", "body", None).unwrap();
+        crate::api::registry::quarantine_entry(&primary, "retained model selector test");
+        Spi::run("SELECT postvec.disable('docs','body')").unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.disable('docs','body')",
+            r#"multiple retained entries with models ["m", "m2"]"#,
+        );
+    }
+
+    #[pg_test]
+    fn ab_registration_refuses_chunked_observed_and_migrating_primaries() {
+        docs_enabled();
+        Spi::run("SELECT postvec.migrate('docs','body','m2');
+                  CREATE TABLE chunk_source (id bigint PRIMARY KEY, body text);
+                  SELECT postvec.enable('chunk_source','body','m',chunking=>'recursive',destination=>'chunks');
+                  CREATE TABLE observed_source (id bigint PRIMARY KEY, body text, v vector(3));
+                  SELECT postvec.adopt('observed_source','body','v','m',sync=>false,backfill=>'none')").unwrap();
+        for table in ["chunk_source", "observed_source"] {
+            assert_ab_refuses(
+                &format!("PERFORM postvec.add_model('{table}','body','m2','second_vec')"),
+                "requires a synced column-mode primary",
+            );
+        }
+        assert_ab_refuses(
+            "PERFORM postvec.add_model('docs','body','m2','second_vec')",
+            "finish or abort",
+        );
+    }
+
+    #[pg_test]
+    fn ab_seed_refuses_finalize_and_detects_a_missing_donor() {
+        docs_enabled();
+        Spi::run("SELECT postvec.add_model('docs','body','m2','second_vec')").unwrap();
+        let id = Spi::get_one::<i64>("SELECT id FROM postvec.migrations")
+            .unwrap()
+            .unwrap();
+        assert_ab_refuses(
+            &format!("PERFORM postvec.migration_finalize({id})"),
+            "without a column swap",
+        );
+        assert_ab_refuses(
+            "PERFORM postvec.promote('docs','body','m2')",
+            "finish the target's fill",
+        );
+        Spi::run("ALTER TABLE docs DROP COLUMN body_semantic").unwrap();
+        assert!(matches!(read_migration_batch(id, 10), BatchRead::Idle));
+        assert_eq!(Migration::load(id).unwrap().state, "failed");
+        Spi::run(&format!("SELECT postvec.migration_abort({id})")).unwrap();
+        assert_eq!(Migration::load(id).unwrap().state, "aborted");
+    }
+
+    #[pg_test]
+    fn ab_teardown_cancels_the_seed_and_respects_column_retention() {
+        docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','second_vec');
+                  SELECT postvec.disable_model('docs','body','m2',drop_column=>true)",
+        )
+        .unwrap();
+        let state = || {
+            Spi::get_one::<String>("SELECT state FROM postvec.migrations")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(state(), "aborted");
+        assert!(crate::api::registry::column_type(resolve_test_docs(), "second_vec").is_none());
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','second_vec');
+                  SELECT postvec.uninstall()",
+        )
+        .unwrap();
+        assert_eq!(state(), "aborted");
+        for column in ["body_semantic", "second_vec"] {
+            assert!(crate::api::registry::column_type(resolve_test_docs(), column).is_some());
+        }
+        Spi::run("SELECT postvec.uninstall(drop_columns=>true)").unwrap();
+        for column in ["body_semantic", "second_vec"] {
+            assert!(crate::api::registry::column_type(resolve_test_docs(), column).is_none());
+        }
+    }
+
+    fn resolve_test_docs() -> pg_sys::Oid {
+        Spi::get_one::<pg_sys::Oid>("SELECT 'docs'::regclass::oid")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[pg_test]
+    fn ab_convert_advances_on_a_text_primary_key_named_txt() {
+        seed_models();
+        let client = MockClient::new(3).with_convert_dim(4);
+        for (table, start) in [
+            (
+                "txt_migrate",
+                "SELECT postvec.migrate('txt_migrate','body','m2')",
+            ),
+            (
+                "txt_trial",
+                "SELECT postvec.add_model('txt_trial','body','m2','second_vec')",
+            ),
+        ] {
+            Spi::run(&format!(
+                "CREATE TABLE {table} (txt text PRIMARY KEY, body text);
+                 SELECT postvec.enable('{table}','body','m',backfill=>false);
+                 INSERT INTO {table} VALUES ('first','one','[1,2,3]'), ('second','two','[3,2,1]');
+                 DELETE FROM postvec.jobs WHERE registry_id IN
+                    (SELECT id FROM postvec.registry WHERE table_name = '{table}');
+                 {start}"
+            ))
+            .unwrap();
+            let id = Spi::get_one_with_args::<i64>(
+                "SELECT m.id FROM postvec.migrations m JOIN postvec.registry r ON r.id=m.registry_id
+                 WHERE r.table_name = $1", &[table.into()],
+            ).unwrap().unwrap();
+            assert_eq!(drive(&client, id, 1), (2, 0, true), "{table}");
+        }
+    }
+
+    #[pg_test]
+    fn ab_seed_converts_current_vectors_and_embeds_gaps() {
+        let donor = docs_enabled();
+        Spi::run(
+            "INSERT INTO docs (body, body_semantic) VALUES ('fifth', '[5,5,5]');
+                  DELETE FROM postvec.jobs WHERE pk_value = '5'",
+        )
+        .unwrap();
+        // This edit predates the challenger. Its donor job is still pending.
+        Spi::run("UPDATE docs SET body = 'edited before registration' WHERE id = 2").unwrap();
+        let challenger =
+            Spi::get_one::<i64>("SELECT postvec.add_model('docs','body','m2','second_vec')")
+                .unwrap()
+                .unwrap();
+        let mid = Spi::get_one_with_args::<i64>(
+            "SELECT id FROM postvec.migrations WHERE registry_id = $1",
+            &[challenger.into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(Migration::load(mid).unwrap().seed_from(), Some(donor));
+        let BatchRead::Work(batch) = read_migration_batch(mid, 10) else {
+            panic!("no seed batch")
+        };
+        assert_eq!(batch.pks, vec!["1", "3", "5"]);
+        Spi::run(
+            "UPDATE docs SET body = 'edited during conversion' WHERE id = 3;
+                  UPDATE docs SET body = NULL WHERE id = 5",
+        )
+        .unwrap();
+        let mock = MockClient::new(4).with_convert_dim(4);
+        let results = run_inference(&mock, &batch, 1000).unwrap();
+        assert_eq!(apply_migration_batch(&batch, &results).done, 1);
+        assert!(matches!(read_migration_batch(mid, 10), BatchRead::Finished));
+        assert_eq!(Migration::load(mid).unwrap().state, "done");
+        assert_eq!(
+            RegistryEntry::load(challenger).unwrap().backfill_mode,
+            "cursor"
+        );
+        assert_eq!(crate::worker::backfill::enqueue_chunks(20, false), 3);
+        let keys = Spi::get_one_with_args::<Vec<String>>(
+            "SELECT array_agg(pk_value ORDER BY pk_value) FROM postvec.jobs WHERE registry_id = $1",
+            &[challenger.into()],
+        )
+        .unwrap();
+        assert_eq!(
+            keys,
+            Some(vec![
+                "2".to_string(),
+                "3".to_string(),
+                "4".to_string(),
+                "5".to_string()
+            ])
+        );
+        assert_eq!(Spi::get_one::<Vec<i64>>(
+            "SELECT array_agg(id) FROM docs WHERE second_vec IS NOT NULL",
+        ).unwrap(), Some(vec![1]));
+    }
+
+    #[pg_test]
+    fn ab_abort_keeps_the_challenger_target() {
+        docs_enabled();
+        let id = Spi::get_one::<i64>("SELECT postvec.add_model('docs','body','m2','second_vec')")
+            .unwrap()
+            .unwrap();
+        let mid = Spi::get_one_with_args::<i64>(
+            "SELECT id FROM postvec.migrations WHERE registry_id = $1",
+            &[id.into()],
+        )
+        .unwrap()
+        .unwrap();
+        let BatchRead::Work(batch) = read_migration_batch(mid, 10) else {
+            panic!("no seed batch")
+        };
+        Spi::run(&format!("SELECT postvec.migration_abort({mid})")).unwrap();
+        assert_eq!(Migration::load(mid).unwrap().state, "aborted");
+        let results = run_inference(&MockClient::new(4).with_convert_dim(4), &batch, 1000).unwrap();
+        assert!(!apply_migration_batch(&batch, &results).advanced);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(second_vec) FROM docs").unwrap(),
+            Some(0)
+        );
     }
 
     #[pg_test]

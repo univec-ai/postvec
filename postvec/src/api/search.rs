@@ -33,7 +33,27 @@ type Row = (
 /// Resolve `'schema.table'` for search (no ownership requirement — reading
 /// the table through SPI enforces SELECT privilege naturally).
 fn search_relation(relation: &str) -> RelInfo {
-    resolve_relation(relation)
+    let rel = resolve_relation(relation);
+    unsafe {
+        pg_sys::LockRelationOid(rel.oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
+    rel
+}
+
+fn load_search_entry(rel: &RelInfo, column: &str, model: Option<&str>) -> RegistryEntry {
+    let (schema, table) = (&rel.schema, &rel.table);
+    crate::registry::search_entry(schema, table, column, model).unwrap_or_else(|| {
+        if let Some(model) = model {
+            error!("postvec: model {model:?} is not enabled for {schema}.{table}.{column}");
+        }
+        if crate::registry::source_entries(schema, table, column)
+            .iter()
+            .any(|entry| entry.state != "disabled")
+        {
+            error!("postvec: {schema}.{table}.{column} has no primary entry; promote a model");
+        }
+        error!("postvec: {schema}.{table}.{column} is not enabled");
+    })
 }
 
 // ---- Typed metadata filters ----------------------------------------
@@ -714,10 +734,76 @@ fn search(
         name!(chunk_text, Option<String>),
     ),
 > {
+    TableIterator::new(search_impl(
+        relation,
+        column_name,
+        query,
+        limit_n,
+        semantic_weight,
+        rrf_k,
+        candidates,
+        filter,
+        None,
+    ))
+}
+
+#[pg_extern]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn search_model(
+    relation: &str,
+    column_name: &str,
+    model: &str,
+    query: &str,
+    limit_n: default!(i32, 10),
+    semantic_weight: default!(f32, 0.5),
+    rrf_k: default!(i32, 60),
+    candidates: default!(Option<i32>, "NULL"),
+    filter: default!(Option<JsonB>, "NULL"),
+) -> TableIterator<
+    'static,
+    (
+        name!(pk_value, String),
+        name!(rrf_score, f64),
+        name!(semantic_rank, Option<i64>),
+        name!(fts_rank, Option<i64>),
+        name!(semantic_distance, Option<f64>),
+        name!(fts_score, Option<f64>),
+        name!(chunk_seq, Option<i32>),
+        name!(chunk_start, Option<i64>),
+        name!(chunk_end, Option<i64>),
+        name!(chunk_text, Option<String>),
+    ),
+> {
+    crate::registry::check_legacy_execute(
+        "postvec.search(text,text,text,integer,real,integer,integer,jsonb)",
+    );
+    TableIterator::new(search_impl(
+        relation,
+        column_name,
+        query,
+        limit_n,
+        semantic_weight,
+        rrf_k,
+        candidates,
+        filter,
+        Some(model),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_impl(
+    relation: &str,
+    column_name: &str,
+    query: &str,
+    limit_n: i32,
+    semantic_weight: f32,
+    rrf_k: i32,
+    candidates: Option<i32>,
+    filter: Option<JsonB>,
+    model: Option<&str>,
+) -> Vec<Row> {
     let rel = search_relation(relation);
-    let (schema, table) = (rel.schema.clone(), rel.table.clone());
-    let entry = RegistryEntry::load_active(&schema, &table, column_name)
-        .unwrap_or_else(|| error!("postvec: {schema}.{table}.{column_name} is not enabled"));
+    let entry = load_search_entry(&rel, column_name, model);
     assert_observed_sentinel(&entry);
     crate::api::embed::assert_input_within_cap("search query", query.len());
 
@@ -757,7 +843,7 @@ fn search(
         Err(e) => degrade_or_error(&format!("{e}")),
     };
 
-    let rows = hybrid_rows(
+    hybrid_rows(
         &entry,
         qvec.as_deref(),
         query,
@@ -766,8 +852,7 @@ fn search(
         rrf_k,
         cand,
         &rendered,
-    );
-    TableIterator::new(rows)
+    )
 }
 
 /// Like [`search`] but with a caller-supplied query vector — skips the inline
@@ -801,10 +886,81 @@ fn search_with_vector<'a>(
         name!(chunk_text, Option<String>),
     ),
 > {
+    TableIterator::new(search_with_vector_impl(
+        relation,
+        column_name,
+        query_vector,
+        query_text,
+        limit_n,
+        semantic_weight,
+        rrf_k,
+        candidates,
+        filter,
+        None,
+    ))
+}
+
+#[pg_extern]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn search_with_vector_model<'a>(
+    relation: &str,
+    column_name: &str,
+    model: &str,
+    query_vector: pgrx::Array<'a, f32>,
+    query_text: default!(&str, "''"),
+    limit_n: default!(i32, 10),
+    semantic_weight: default!(f32, 0.5),
+    rrf_k: default!(i32, 60),
+    candidates: default!(Option<i32>, "NULL"),
+    filter: default!(Option<JsonB>, "NULL"),
+) -> TableIterator<
+    'static,
+    (
+        name!(pk_value, String),
+        name!(rrf_score, f64),
+        name!(semantic_rank, Option<i64>),
+        name!(fts_rank, Option<i64>),
+        name!(semantic_distance, Option<f64>),
+        name!(fts_score, Option<f64>),
+        name!(chunk_seq, Option<i32>),
+        name!(chunk_start, Option<i64>),
+        name!(chunk_end, Option<i64>),
+        name!(chunk_text, Option<String>),
+    ),
+> {
+    crate::registry::check_legacy_execute(
+        "postvec.search_with_vector(text,text,real[],text,integer,real,integer,integer,jsonb)",
+    );
+    TableIterator::new(search_with_vector_impl(
+        relation,
+        column_name,
+        query_vector,
+        query_text,
+        limit_n,
+        semantic_weight,
+        rrf_k,
+        candidates,
+        filter,
+        Some(model),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_with_vector_impl<'a>(
+    relation: &str,
+    column_name: &str,
+    query_vector: pgrx::Array<'a, f32>,
+    query_text: &str,
+    limit_n: i32,
+    semantic_weight: f32,
+    rrf_k: i32,
+    candidates: Option<i32>,
+    filter: Option<JsonB>,
+    model: Option<&str>,
+) -> Vec<Row> {
     let rel = search_relation(relation);
-    let (schema, table) = (rel.schema.clone(), rel.table.clone());
-    let entry = RegistryEntry::load_active(&schema, &table, column_name)
-        .unwrap_or_else(|| error!("postvec: {schema}.{table}.{column_name} is not enabled"));
+    let (schema, table) = (&rel.schema, &rel.table);
+    let entry = load_search_entry(&rel, column_name, model);
     assert_observed_sentinel(&entry);
     // Dimension checked against the borrowed array datum before any Rust
     // copy; the copy below is bounded by the entry's declared dimension.
@@ -835,7 +991,7 @@ fn search_with_vector<'a>(
     });
     validate_search_args(limit_n, semantic_weight, rrf_k, cand);
     let rendered = render_filter(rel.oid, SEARCH_ALIAS, filter.as_ref().map(|j| &j.0), 3);
-    let rows = hybrid_rows(
+    hybrid_rows(
         &entry,
         Some(&query_vector),
         query_text,
@@ -844,8 +1000,134 @@ fn search_with_vector<'a>(
         rrf_k,
         cand,
         &rendered,
+    )
+}
+
+#[pg_extern]
+#[allow(clippy::type_complexity)]
+fn compare(
+    relation: &str,
+    column_name: &str,
+    queries: pgrx::Array<'_, String>,
+    model_b: &str,
+    model_a: default!(Option<&str>, "NULL"),
+    limit_n: default!(i32, 10),
+    filter: default!(Option<JsonB>, "NULL"),
+) -> TableIterator<
+    'static,
+    (
+        name!(query_index, i32),
+        name!(query, String),
+        name!(overlap_at_k, f64),
+        name!(pks_a, Vec<String>),
+        name!(pks_b, Vec<String>),
+    ),
+> {
+    crate::registry::check_legacy_execute(
+        "postvec.search(text,text,text,integer,real,integer,integer,jsonb)",
     );
-    TableIterator::new(rows)
+    if queries.is_empty() || queries.len() > 128 || !(1..=100).contains(&limit_n) {
+        error!("postvec: compare() requires 1 to 128 queries and limit_n between 1 and 100");
+    }
+    let mut total_bytes = 0usize;
+    let queries: Vec<String> = queries
+        .iter()
+        .map(|query| {
+            let query =
+                query.unwrap_or_else(|| error!("postvec: compare() queries cannot contain NULL"));
+            crate::api::embed::assert_input_within_cap("compare query", query.len());
+            total_bytes += query.len();
+            if total_bytes > 1024 * 1024 {
+                error!("postvec: compare() query text exceeds 1 MiB");
+            }
+            query
+        })
+        .collect();
+    let rel = search_relation(relation);
+    let resolve = |model| {
+        let entry = load_search_entry(&rel, column_name, model);
+        assert_observed_sentinel(&entry);
+        entry
+    };
+    let a = resolve(model_a);
+    let b = resolve(Some(model_b));
+    if a.id == b.id {
+        error!("postvec: compare() requires two distinct entries");
+    }
+    if a.is_recursive() || b.is_recursive() {
+        error!("postvec: compare() requires column-mode entries");
+    }
+    let rendered = render_filter(rel.oid, SEARCH_ALIAS, filter.as_ref().map(|j| &j.0), 2);
+    let embed = |entry: &RegistryEntry| {
+        let vectors = embed_texts(
+            &queries,
+            &entry.model,
+            entry.space.as_deref(),
+            crate::client::EmbedPurpose::Query,
+        )
+        .unwrap_or_else(|e| error!("postvec: query embedding for {:?} failed: {e}", entry.model));
+        if vectors.len() != queries.len()
+            || vectors
+                .iter()
+                .any(|v| v.len() != entry.dim as usize || v.iter().any(|x| !x.is_finite()))
+        {
+            error!("postvec: invalid query embeddings for {:?}", entry.model);
+        }
+        vectors
+    };
+    let vectors = [embed(&a), embed(&b)];
+    TableIterator::new(compare_ranked(
+        queries,
+        [&a, &b],
+        vectors,
+        limit_n,
+        &rendered,
+    ))
+}
+
+type ComparisonRow = (i32, String, f64, Vec<String>, Vec<String>);
+
+fn compare_ranked(
+    queries: Vec<String>,
+    [a, b]: [&RegistryEntry; 2],
+    [a_vectors, b_vectors]: [Vec<Vec<f32>>; 2],
+    limit_n: i32,
+    rendered: &RenderedFilter,
+) -> Vec<ComparisonRow> {
+    let rank = |entry: &RegistryEntry, vector: &[f32]| {
+        let sql =
+            postvec_core::search::semantic_keys_sql(entry, limit_n, rendered.predicate.as_deref());
+        let vector = serialize_vector(vector);
+        Spi::connect(|client| {
+            let args = std::iter::once(vector.as_str().into())
+                .chain(rendered.values.iter().map(|v| v.as_str().into()))
+                .collect::<Vec<_>>();
+            client
+                .select(sql.as_str(), None, &args)
+                .unwrap()
+                .map(|r| r.get::<String>(1).unwrap().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    queries
+        .into_iter()
+        .zip(a_vectors)
+        .zip(b_vectors)
+        .enumerate()
+        .map(|(index, ((query, av), bv))| {
+            let a_keys = rank(a, &av);
+            let b_keys = rank(b, &bv);
+            let a_set: std::collections::HashSet<_> = a_keys.iter().collect();
+            let shared = b_keys.iter().filter(|key| a_set.contains(key)).count();
+            (
+                index as i32 + 1,
+                query,
+                shared as f64 / f64::from(limit_n),
+                a_keys,
+                b_keys,
+            )
+        })
+        .collect()
 }
 
 // Selective filters can exhaust HNSW's default fixed candidate scan before
@@ -861,9 +1143,22 @@ ALTER FUNCTION postvec.search(text, text, text, integer, real, integer, integer,
     SET hnsw.iterative_scan = 'relaxed_order';
 ALTER FUNCTION postvec.search_with_vector(text, text, real[], text, integer, real, integer, integer, jsonb)
     SET hnsw.iterative_scan = 'relaxed_order';
+ALTER FUNCTION postvec.search_model(text, text, text, text, integer, real, integer, integer, jsonb)
+    SET hnsw.iterative_scan = 'relaxed_order';
+ALTER FUNCTION postvec.search_with_vector_model(text, text, text, real[], text, integer, real, integer, integer, jsonb)
+    SET hnsw.iterative_scan = 'relaxed_order';
+ALTER FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb)
+    SET hnsw.iterative_scan = 'relaxed_order';
+REVOKE EXECUTE ON FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb) FROM PUBLIC;
 "#,
     name = "postvec_search_iterative_scan",
-    requires = [search, search_with_vector]
+    requires = [
+        search,
+        search_with_vector,
+        search_model,
+        search_with_vector_model,
+        compare
+    ]
 );
 
 /// Validate the model's response to a single-query embed request before it is
@@ -908,6 +1203,7 @@ fn degrade_or_error(reason: &str) -> Option<Vec<f32>> {
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
+    use super::{compare_ranked, render_filter, search_relation, SEARCH_ALIAS};
     use crate::registry::RegistryEntryDb as _;
     use crate::registry::{serialize_vector, RegistryEntry};
     use pgrx::prelude::*;
@@ -2012,14 +2308,206 @@ mod tests {
         );
     }
 
+    #[pg_test]
+    fn ab_search_follows_the_explicit_primary_at_equal_width() {
+        let donor = crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "INSERT INTO postvec.models (name,model_type,target_dim,raw)
+                  VALUES ('equal-width','embed',3,'{}')",
+        )
+        .unwrap();
+        let challenger = Spi::get_one::<i64>(
+            "SELECT postvec.add_model('docs','body','equal-width','second_vec',fill=>'embed')",
+        )
+        .unwrap()
+        .unwrap();
+        Spi::run(
+            "UPDATE docs SET
+            body_semantic = CASE id WHEN 1 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END,
+            second_vec = CASE id WHEN 2 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END",
+        )
+        .unwrap();
+        crate::worker::backfill::enqueue_chunks(20, false);
+        let first = || {
+            Spi::get_one::<String>(
+            "SELECT pk_value FROM postvec.search_with_vector('docs','body',ARRAY[1,0,0]::real[],limit_n=>1)"
+        ).unwrap().unwrap()
+        };
+        let explicit = || {
+            Spi::get_one::<String>(
+            "SELECT pk_value FROM postvec.search_with_vector_model('docs','body','equal-width',ARRAY[1,0,0]::real[],limit_n=>1)"
+        ).unwrap().unwrap()
+        };
+        assert_eq!(first(), "1");
+        assert_eq!(explicit(), "2");
+        let a = RegistryEntry::load(donor).unwrap();
+        let b = RegistryEntry::load(challenger).unwrap();
+        let rel = search_relation("docs");
+        let no_filter = render_filter(rel.oid, SEARCH_ALIAS, None, 3);
+        let compare = compare_ranked(
+            vec!["q".to_string()],
+            [&a, &b],
+            [vec![vec![1.0, 0.0, 0.0]], vec![vec![1.0, 0.0, 0.0]]],
+            1,
+            &no_filter,
+        );
+        assert_eq!(
+            compare,
+            vec![(1, "q".into(), 0.0, vec!["1".into()], vec!["2".into()])]
+        );
+        Spi::run("SELECT postvec.promote('docs','body','equal-width')").unwrap();
+        assert_eq!(first(), "2");
+        Spi::run("SELECT postvec.promote('docs','body','m')").unwrap();
+        assert_eq!(first(), "1");
+        crate::api::registry::quarantine_entry(&a, "A/B quarantine test");
+        assert!(crate::registry::search_entry("public", "docs", "body", None).is_none());
+        assert_eq!(explicit(), "2");
+        Spi::run("SELECT postvec.promote('docs','body','equal-width')").unwrap();
+        Spi::run("SELECT postvec.disable_model('docs','body','m',drop_column=>true)").unwrap();
+        assert_eq!(first(), "2");
+        assert_eq!(RegistryEntry::load(challenger).unwrap().state, "active");
+        Spi::run("UPDATE docs SET body='fresh' WHERE id=2").unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM postvec.jobs").unwrap(),
+            Some(1)
+        );
+    }
+
+    #[pg_test]
+    fn ab_search_honors_executor_role_inside_a_definer() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "CREATE ROLE ab_app;
+             REVOKE EXECUTE ON FUNCTION postvec.search_with_vector(text,text,real[],text,integer,real,integer,integer,jsonb) FROM PUBLIC;
+             CREATE FUNCTION public.ab_app_find(v real[]) RETURNS SETOF text LANGUAGE sql SECURITY DEFINER
+                SET search_path = pg_catalog, public AS
+                $$ SELECT pk_value FROM postvec.search_with_vector_model('public.docs','body','m',v) $$;
+             GRANT EXECUTE ON FUNCTION public.ab_app_find(real[]) TO ab_app;
+             SET ROLE ab_app",
+        ).unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM public.ab_app_find(ARRAY[1,0,0]::real[])")
+                .unwrap(),
+            Some(3)
+        );
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    #[cfg(feature = "embedded")]
+    #[pg_test]
+    fn ab_compare_batches_queries_through_sql() {
+        use crate::proto::ninference_service_server::{NinferenceService, NinferenceServiceServer};
+        use crate::proto::{
+            ConvertEmbeddingsRequest, ConvertEmbeddingsResponse, EmbedTextsRequest,
+            EmbedTextsResponse,
+        };
+        use prost_types::{value::Kind, ListValue, Value};
+        use tonic::{Request, Response, Status};
+
+        struct TestInference;
+        #[tonic::async_trait]
+        impl NinferenceService for TestInference {
+            async fn embed_texts(
+                &self,
+                request: Request<EmbedTextsRequest>,
+            ) -> Result<Response<EmbedTextsResponse>, Status> {
+                let request = request.into_inner();
+                if request.texts != ["first", "second"] || request.input_type != "search_query" {
+                    return Err(Status::invalid_argument(
+                        "expected both query texts in a query batch",
+                    ));
+                }
+                let dims = match request.model.as_str() {
+                    "m" => 3,
+                    "m2" => 4,
+                    _ => return Err(Status::not_found("unexpected test model")),
+                };
+                let vectors = (0..2)
+                    .map(|_| Value {
+                        kind: Some(Kind::ListValue(ListValue {
+                            values: (0..dims)
+                                .map(|i| Value {
+                                    kind: Some(Kind::NumberValue(if i == 0 { 1.0 } else { 0.0 })),
+                                })
+                                .collect(),
+                        })),
+                    })
+                    .collect();
+                Ok(Response::new(EmbedTextsResponse {
+                    embeddings: Some(ListValue { values: vectors }),
+                    usage: None,
+                }))
+            }
+
+            async fn convert_embeddings(
+                &self,
+                _: Request<ConvertEmbeddingsRequest>,
+            ) -> Result<Response<ConvertEmbeddingsResponse>, Status> {
+                Err(Status::unimplemented("test embeds queries only"))
+            }
+        }
+
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run("SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed');
+                  UPDATE docs SET body_semantic = CASE id WHEN 1 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END,
+                      second_vec = CASE id WHEN 2 THEN '[1,0,0,0]'::vector ELSE '[0,1,0,0]'::vector END").unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let incoming = {
+            let _guard = runtime.enter();
+            tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap()
+        };
+        let address = std::ffi::CString::new(incoming.local_addr().unwrap().to_string()).unwrap();
+        let server = runtime.spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(NinferenceServiceServer::new(TestInference))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let result = unsafe {
+            pg_sys::set_config_option(
+                c"postvec.grpc_endpoints".as_ptr(),
+                address.as_ptr(),
+                pg_sys::GucContext::PGC_SIGHUP,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_LOCAL,
+                true,
+                pgrx::PgLogLevel::ERROR as i32,
+                false,
+            )
+        };
+        assert_eq!(result, 1);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM postvec.compare('docs','body',ARRAY['first','second'],'m2',limit_n=>1,filter=>'{\"id\":{\"lte\":2}}'::jsonb)
+            WHERE pks_a=ARRAY['1'] AND pks_b=ARRAY['2'] AND overlap_at_k=0").unwrap(), Some(2));
+        server.abort();
+    }
+
+    #[pg_test(
+        error = "postvec: query embedding for \"m\" failed: model \"m\" is not embeddable: no embed model matches and no converter targets it (try postvec.refresh_models())"
+    )]
+    fn ab_compare_raises_on_unavailable_inference() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed');
+                  DELETE FROM postvec.models WHERE name='m';
+                  SELECT * FROM postvec.compare('docs','body',ARRAY['some query'],'m2')",
+        )
+        .unwrap();
+    }
+
     /// The exact installed signatures carry the pgvector iterative-scan
     /// function-local setting.
     #[pg_test]
     fn search_functions_set_iterative_scan() {
         for sig in [
-            "postvec.search(text, text, text, integer, real, integer, integer, jsonb)",
-            "postvec.search_with_vector(text, text, real[], text, integer, real, integer, \
-             integer, jsonb)",
+            "postvec.search(text,text,text,integer,real,integer,integer,jsonb)",
+            "postvec.search_with_vector(text,text,real[],text,integer,real,integer,integer,jsonb)",
+            "postvec.search_model(text,text,text,text,integer,real,integer,integer,jsonb)",
+            "postvec.search_with_vector_model(text,text,text,real[],text,integer,real,integer,integer,jsonb)",
         ] {
             let config = Spi::get_one_with_args::<Vec<String>>(
                 "SELECT proconfig FROM pg_proc WHERE oid = $1::regprocedure",

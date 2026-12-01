@@ -1351,6 +1351,7 @@ postvec.http_endpoints = 'https://192.0.2.2:22222'
                 vector_column: "body_semantic".into(),
                 model: "m".into(),
                 space: None,
+                is_primary: true,
                 dim: 4,
                 state: "active".into(),
                 pending_jobs: 4,

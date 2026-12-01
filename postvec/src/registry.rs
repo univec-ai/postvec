@@ -787,6 +787,120 @@ impl RegistryEntryDb for RegistryEntry {
         })
     }
 }
+pub(crate) fn check_legacy_execute(signature: &str) {
+    check_legacy_execute_as(signature, unsafe { pg_sys::GetUserId() });
+}
+
+pub(crate) fn check_legacy_execute_as(signature: &str, invoker: pg_sys::Oid) {
+    let allowed = Spi::get_one_with_args::<bool>(
+        "SELECT pg_catalog.has_function_privilege($1, $2, 'EXECUTE')",
+        &[invoker.into(), signature.into()],
+    )
+    .unwrap()
+    .unwrap_or(false);
+    if !allowed {
+        pgrx::ereport!(
+            ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+            format!("postvec: permission denied for {signature}"),
+        );
+    }
+}
+
+pub(crate) fn source_entries(schema: &str, table: &str, column: &str) -> Vec<RegistryEntry> {
+    let sql = format!(
+        "{} WHERE table_schema = $1 AND table_name = $2 AND source_column = $3
+         ORDER BY (state = 'disabled'), id DESC",
+        RegistryEntry::SELECT
+    );
+    Spi::connect(|client| {
+        client
+            .select(
+                sql.as_str(),
+                None,
+                &[schema.into(), table.into(), column.into()],
+            )
+            .unwrap()
+            .map(|row| RegistryEntry::from_row(&row))
+            .collect()
+    })
+}
+
+pub(crate) fn require_single_source_entry(
+    schema: &str,
+    table: &str,
+    column: &str,
+    operation: &str,
+) -> Option<RegistryEntry> {
+    let mut live = source_entries(schema, table, column)
+        .into_iter()
+        .filter(|r| r.state != "disabled");
+    let entry = live.next()?;
+    if live.next().is_some() {
+        error!("postvec: {schema}.{table}.{column} has multiple entries; settle the A/B trial before {operation}()");
+    }
+    Some(entry)
+}
+
+pub(crate) fn select_source_entry(
+    schema: &str,
+    table: &str,
+    column: &str,
+    model: Option<&str>,
+    allow_disabled: bool,
+) -> Option<RegistryEntry> {
+    let mut entries = source_entries(schema, table, column)
+        .into_iter()
+        .filter(|entry| {
+            (allow_disabled || entry.state != "disabled")
+                && model.is_none_or(|model| entry.model == model)
+        });
+    let first = entries.next()?;
+    if model.is_none() || first.state == "disabled" {
+        if let Some(second) = entries.next() {
+            if first.state == "disabled" && second.state == "disabled" {
+                if let Some(model) = model {
+                    error!("postvec: {schema}.{table}.{column} has multiple retained entries for model {model:?}; inspect their vector columns in postvec.registry");
+                }
+                let mut models = vec![first.model, second.model];
+                models.extend(entries.map(|entry| entry.model));
+                models.sort_unstable();
+                models.dedup();
+                error!("postvec: {schema}.{table}.{column} has multiple retained entries with models {models:?}; select one with disable_model()");
+            }
+            if second.state != "disabled" {
+                error!("postvec: {schema}.{table}.{column} has multiple entries; use the model-specific function");
+            }
+        }
+    }
+    Some(first)
+}
+
+pub(crate) fn search_entry(
+    schema: &str,
+    table: &str,
+    column: &str,
+    model: Option<&str>,
+) -> Option<RegistryEntry> {
+    let sql = format!(
+        "{} WHERE table_schema = $1 AND table_name = $2 AND source_column = $3
+         AND state <> 'disabled'
+         AND CASE WHEN $4::text IS NULL THEN is_primary ELSE model = $4 END",
+        RegistryEntry::SELECT
+    );
+    Spi::connect(|client| {
+        client
+            .select(
+                sql.as_str(),
+                Some(1),
+                &[schema.into(), table.into(), column.into(), model.into()],
+            )
+            .unwrap()
+            .next()
+            .map(|row| RegistryEntry::from_row(&row))
+    })
+}
+
 /// Whether any index depends on the vector column (see
 /// [`vector_index_probe_sql`]).
 pub fn vector_index_exists(qualified_table: &str, vector_column: &str) -> bool {

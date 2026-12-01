@@ -428,15 +428,92 @@ fn bulleted(items: &[String]) -> String {
         .join("\n")
 }
 
+impl Migration {
+    pub(crate) fn seed_from(&self) -> Option<i64> {
+        self.resolved_via["seed_from"].as_i64()
+    }
+}
+
+pub(crate) fn start_seed(source: &RegistryEntry, target: &RegistryEntry) {
+    let source_space = source.space.as_deref().unwrap_or(&source.model);
+    let target_space = target.space.as_deref().unwrap_or(&target.model);
+    let converter = resolve_convert(source_space, target_space)
+        .unwrap_or_else(|e| error!("postvec: {e}; use fill => 'embed'"));
+    if let Some(provider) = crate::api::registry::external_provider_of_converter(&converter) {
+        notice!("postvec: conversion route {converter:?} will send stored vectors to external provider {provider:?}");
+    }
+    let route = JsonB(serde_json::json!({
+        "kind": "direct", "model": converter, "space": target_space, "seed_from": source.id
+    }));
+    Spi::run_with_args(
+        "INSERT INTO postvec.migrations
+             (registry_id, old_model, new_model, old_dim, new_dim, strategy,
+              resolved_via, new_column, reindex, rows_total)
+         VALUES ($1,$2,$3,$4,$5,'convert',$6,$7,'manual',0)",
+        &[
+            target.id.into(),
+            source.model.as_str().into(),
+            target.model.as_str().into(),
+            source.dim.into(),
+            target.dim.into(),
+            route.into(),
+            target.vector_column.as_str().into(),
+        ],
+    )
+    .unwrap();
+}
+
+pub(crate) fn has_running_seed_from(id: i64) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT FROM postvec.migrations WHERE resolved_via->'seed_from' = to_jsonb($1::bigint)
+                         AND state = 'running')",
+        &[id.into()],
+    ).unwrap().unwrap_or(false)
+}
+
+pub(crate) fn has_abortable_seed(id: i64) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT FROM postvec.migrations
+                        WHERE registry_id = $1 AND resolved_via ? 'seed_from'
+                          AND state IN ('running','failed'))",
+        &[id.into()],
+    )
+    .unwrap()
+    .unwrap_or(false)
+}
+
+pub(crate) fn stop_seeds_for(id: i64, repair: bool) {
+    Spi::run_with_args(
+        "UPDATE postvec.migrations SET state = 'aborted', finished_at = now()
+          WHERE registry_id = $1 AND resolved_via ? 'seed_from' AND state IN ('running','failed')",
+        &[id.into()],
+    )
+    .unwrap();
+    if repair {
+        queue_seed_gaps(id);
+    }
+}
+
+pub(crate) fn queue_seed_gaps(id: i64) {
+    Spi::run_with_args(
+        "UPDATE postvec.registry SET backfill_mode = 'cursor', backfill_watermark = NULL
+          WHERE id = $1 AND state = 'active'",
+        &[id.into()],
+    )
+    .unwrap();
+}
+
 fn load_entry_checked(relation: &str, column_name: &str) -> RegistryEntry {
     let rel = resolve_relation(relation);
     assert_owner(&rel);
-    RegistryEntry::load_active(&rel.schema, &rel.table, column_name).unwrap_or_else(|| {
-        error!(
-            "postvec: {}.{}.{column_name} is not enabled",
-            rel.schema, rel.table
-        )
-    })
+    crate::api::registry::lock_source_for_lifecycle(&rel);
+    crate::registry::require_single_source_entry(&rel.schema, &rel.table, column_name, "migrate")
+        .unwrap_or_else(|| {
+            error!(
+                "postvec: {}.{}.{column_name} is not enabled",
+                rel.schema, rel.table
+            )
+        })
 }
 
 #[pg_extern]
@@ -608,9 +685,8 @@ fn migrate(
     }
 
     // Progress denominators (chunk counts for a recursive entry), computed
-    // BEFORE the ADD COLUMN so the full-table scan runs under an ordinary
-    // ACCESS SHARE lock rather than the ACCESS EXCLUSIVE the ADD COLUMN
-    // takes. The counts are advisory; rows changing between the count and
+    // before ADD COLUMN escalates the source lock to ACCESS EXCLUSIVE.
+    // The counts are advisory; rows changing between the count and
     // the first batch only shift the displayed percentage. For column-mode
     // reembed, rows whose text is gone can never be re-embedded, so count
     // them up front as skipped (they keep NULL), in the same scan as the
@@ -718,6 +794,9 @@ fn migration_finalize(migration_id: i64) {
         .unwrap_or_else(|| error!("postvec: registry entry {} is gone", m.registry_id));
     let rel = resolve_relation(&entry.qualified_table());
     assert_owner(&rel);
+    if m.seed_from().is_some() {
+        error!("postvec: a conversion fill completes without a column swap; use promote() after it finishes");
+    }
 
     match m.state.as_str() {
         "running" => error!(
@@ -925,6 +1004,21 @@ fn migration_abort(migration_id: i64) {
         .unwrap_or_else(|| error!("postvec: registry entry {} is gone", m.registry_id));
     let rel = resolve_relation(&entry.qualified_table());
     assert_owner(&rel);
+    if m.seed_from().is_some() {
+        crate::api::registry::lock_source_for_lifecycle(&rel);
+        lock_rows(entry.id, migration_id);
+        let current = Migration::load(migration_id)
+            .unwrap_or_else(|| error!("postvec: conversion fill no longer exists"));
+        if !matches!(current.state.as_str(), "running" | "failed") {
+            error!(
+                "postvec: conversion fill {migration_id} is {}",
+                current.state
+            );
+        }
+        stop_seeds_for(entry.id, true);
+        crate::worker::worker_kick();
+        return;
+    }
     let abortable = |m: &Migration| {
         if !matches!(m.state.as_str(), "running" | "awaiting_finalize" | "failed") {
             error!(
@@ -1019,7 +1113,7 @@ fn migration_abort(migration_id: i64) {
 
 /// Row locks on an entry and its migration, registry first, after the table
 /// locks: statements that follow read what a concurrent verb committed.
-fn lock_rows(registry_id: i64, migration_id: i64) {
+pub(crate) fn lock_rows(registry_id: i64, migration_id: i64) {
     Spi::run_with_args(
         "SELECT FROM postvec.registry WHERE id = $1 FOR UPDATE",
         &[registry_id.into()],
@@ -1067,7 +1161,8 @@ fn migration_status(
                         m.old_model, m.new_model, m.strategy,
                         m.resolved_via::text, m.state,
                         m.rows_total, m.rows_done, m.rows_skipped,
-                        CASE WHEN m.rows_total > 0
+                        CASE WHEN m.resolved_via ? 'seed_from' AND m.state = 'done' THEN 100.0
+                             WHEN m.rows_total > 0
                              -- capped: fresh writes routed to the new column
                              -- shrink the driver's share of rows_total
                              THEN LEAST(100.0, round(100.0 * (m.rows_done + m.rows_skipped)
@@ -1122,6 +1217,21 @@ fn migration_status(
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) mod test_fixtures {
     use pgrx::prelude::*;
+
+    pub(crate) fn assert_ab_refuses(sql: &str, expected: &str) {
+        Spi::run(&format!(
+            "DO $check$ BEGIN
+                BEGIN {sql};
+                EXCEPTION WHEN OTHERS THEN
+                    IF position({expected} in SQLERRM) > 0 THEN RETURN; END IF;
+                    RAISE;
+                END;
+                RAISE EXCEPTION 'expected the command to fail';
+             END $check$",
+            expected = crate::registry::quote_literal(expected),
+        ))
+        .unwrap();
+    }
 
     /// Cache fixture: embed models m (dim 3), m2 (dim 4), m3 (dim 5); a
     /// direct converter m→m2; no path at all to m3.

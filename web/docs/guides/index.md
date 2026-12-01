@@ -17,6 +17,7 @@ defaults are in the [SQL reference](/docs/reference/sql).
 | A populated `vector(N)` column | [`adopt()`](/docs/guides/adopt) | [search](/docs/guides/search) on the stored space |
 | Vectors from a model you no longer call | [`adopt()`](/docs/guides/adopt) with that model | [search a retired space](/docs/guides/bridge): each query is converted into the stored space |
 | Long source documents | [`enable(chunking => 'recursive')`](/docs/guides/chunking) | search returns one row per document plus the winning chunk |
+| A challenger model to evaluate | [`add_model()`](/docs/guides/ab-testing) | Compare both entries before promotion |
 | A stored model to replace | [`migrate()`](/docs/guides/migrate) | [`migration_finalize()`](/docs/guides/migrate) swaps the column |
 | An existing pgai or pg_vectorize pipeline | [Coming from pgai](/docs/from-pgai) | map the vectorizer to `enable()` or `adopt()` |
 

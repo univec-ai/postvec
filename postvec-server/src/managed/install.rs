@@ -21,6 +21,7 @@ const UPGRADES: &[&str] = &[
             postvec.embed(text,text);",
         include_str!("../../../postvec/sql/postvec--0.2.0--0.3.0.sql")
     ),
+    include_str!("../../../postvec/sql/managed/ab_registry.sql"),
 ];
 /// Run after the install commits, one statement at a time, on every install.
 /// `CONCURRENTLY`, so writers enqueueing jobs never wait. Each is a no-op once applied.

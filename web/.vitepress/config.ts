@@ -166,6 +166,7 @@ export default defineConfig({
             { text: "Templates", link: "/docs/guides/templates" },
             { text: "Chunking", link: "/docs/guides/chunking" },
             { text: "Adopt existing vectors", link: "/docs/guides/adopt" },
+            { text: "A/B test embedding models", link: "/docs/guides/ab-testing" },
             {
               text: "Search a retired space",
               link: "/docs/guides/bridge",

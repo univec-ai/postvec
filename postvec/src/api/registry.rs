@@ -757,6 +757,177 @@ pub(crate) enum Origin {
     Adopted,
 }
 
+fn lock_source(rel: &RelInfo) {
+    lock_source_in_mode(rel, "ACCESS EXCLUSIVE");
+}
+
+pub(crate) fn lock_source_for_lifecycle(rel: &RelInfo) {
+    lock_source_in_mode(rel, "SHARE UPDATE EXCLUSIVE");
+}
+
+fn lock_source_in_mode(rel: &RelInfo, mode: &str) {
+    Spi::run(&format!(
+        "LOCK TABLE {}.{} IN {mode} MODE",
+        quote_ident(&rel.schema),
+        quote_ident(&rel.table)
+    ))
+    .unwrap_or_else(|e| error!("postvec: locking the source relation failed: {e}"));
+}
+
+#[pg_extern]
+fn add_model(
+    relation: &str,
+    column_name: &str,
+    model: &str,
+    vector_column: &str,
+    fill: default!(&str, "'convert'"),
+    index_mode: default!(&str, "'manual'"),
+) -> i64 {
+    apply_ddl_lock_timeout();
+    let rel = resolve_relation(relation);
+    assert_owner(&rel);
+    lock_source(&rel);
+    let primary = crate::registry::search_entry(&rel.schema, &rel.table, column_name, None)
+        .unwrap_or_else(|| error!("postvec: the source column has no active primary entry"));
+    if primary.is_recursive() || primary.trigger_mode == "none" {
+        error!("postvec: add_model() requires a synced column-mode primary");
+    }
+    if primary.state != "active" || has_unfinished_migration(primary.id) {
+        error!("postvec: finish or abort the primary entry's migration first");
+    }
+    if let Some(reason) = primary.missing_dependency(&[]) {
+        error!("postvec: invalid primary entry: {reason}");
+    }
+    if primary.triggers_missing() {
+        error!("postvec: primary entry is missing its triggers");
+    }
+    if crate::registry::search_entry(&rel.schema, &rel.table, column_name, Some(model)).is_some() {
+        error!("postvec: model {model:?} is already enabled on this source column");
+    }
+
+    let fill = validate_choice("fill", fill, &["convert", "embed"]);
+    let index_mode = validate_choice("index_mode", index_mode, &["manual", "auto", "immediate"]);
+    let plan = plan_entry(
+        rel,
+        column_name,
+        Some(vector_column.to_string()),
+        model,
+        &primary.fts_config,
+        primary.trigger_mode == "statement",
+        Origin::Created,
+        false,
+        true,
+    );
+    let table = primary.qualified_table();
+    assert_index_mode_dimension(
+        &index_mode,
+        plan.dim,
+        &table,
+        vector_column,
+        &primary.distance,
+    );
+    check_embed_route_policy(model, true, "none");
+    notice_external_provider(model, column_name);
+    let format = validate_format(
+        &plan.rel,
+        column_name,
+        vector_column,
+        primary.format.as_deref(),
+        false,
+    );
+    let convert = fill == "convert";
+    if convert && primary.backfill_mode == "cursor" {
+        error!("postvec: wait for primary backfill to finish or use fill => 'embed'");
+    }
+    Spi::run(&format!(
+        "ALTER TABLE {table} ADD COLUMN {} vector({})",
+        quote_ident(vector_column),
+        plan.dim
+    ))
+    .unwrap();
+    let id = insert_registry_row(
+        &plan,
+        column_name,
+        model,
+        &primary.fts_config,
+        false,
+        &primary.distance,
+        &primary.trigger_mode,
+        if convert { "none" } else { "cursor" },
+        true,
+        format.format.as_deref(),
+        &index_mode,
+        None,
+        false,
+    );
+    let entry = RegistryEntry::load(id).expect("challenger just inserted");
+    create_triggers(&entry, &primary.trigger_mode);
+    if convert {
+        crate::api::migrate::start_seed(&primary, &entry);
+    }
+    if index_mode == "immediate" {
+        ensure_vector_index(&entry);
+    }
+    crate::worker::worker_kick();
+    id
+}
+
+pub(crate) fn has_unfinished_migration(id: i64) -> bool {
+    Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT FROM postvec.migrations WHERE registry_id = $1
+                       AND state NOT IN ('done','aborted'))",
+        &[id.into()],
+    )
+    .unwrap()
+    .unwrap_or(false)
+}
+
+#[pg_extern]
+fn promote(relation: &str, column_name: &str, model: &str) {
+    apply_ddl_lock_timeout();
+    let rel = resolve_relation(relation);
+    assert_owner(&rel);
+    lock_source_for_lifecycle(&rel);
+    let target = crate::registry::search_entry(&rel.schema, &rel.table, column_name, Some(model))
+        .unwrap_or_else(|| error!("postvec: model {model:?} is not enabled on this source column"));
+    if target.state != "active"
+        || has_unfinished_migration(target.id)
+        || target.backfill_mode == "cursor"
+    {
+        error!("postvec: finish the target's fill or migration before promotion");
+    }
+    let dead_jobs = Spi::get_one_with_args::<i64>(
+        "SELECT count(*) FROM postvec.jobs_dead WHERE registry_id = $1",
+        &[target.id.into()],
+    )
+    .unwrap()
+    .unwrap_or(0);
+    if dead_jobs > 0 {
+        warning!("postvec: target model {model:?} has {dead_jobs} dead jobs");
+    }
+    if let Some(reason) = target.missing_dependency(&[]) {
+        error!("postvec: invalid target entry: {reason}");
+    }
+    if target.triggers_missing() {
+        error!("postvec: target entry is missing its triggers");
+    }
+    Spi::run_with_args(
+        "UPDATE postvec.registry SET is_primary = false
+          WHERE table_schema = $1 AND table_name = $2 AND source_column = $3 AND is_primary",
+        &[
+            rel.schema.as_str().into(),
+            rel.table.as_str().into(),
+            column_name.into(),
+        ],
+    )
+    .unwrap();
+    Spi::run_with_args(
+        "UPDATE postvec.registry SET is_primary = true WHERE id = $1",
+        &[target.id.into()],
+    )
+    .unwrap();
+}
+
 /// Everything `enable()` and `adopt()` decide identically, computed by
 /// [`plan_entry`]. The planner performs no DDL and writes nothing.
 pub(crate) struct EntryPlan {
@@ -791,6 +962,7 @@ pub(crate) fn plan_entry(
     statement_triggers: bool,
     origin: Origin,
     recursive: bool,
+    challenger: bool,
 ) -> EntryPlan {
     if rel.relkind == "p" && statement_triggers {
         // Statement-level triggers live only on the parent: DML addressed
@@ -856,7 +1028,10 @@ pub(crate) fn plan_entry(
         );
     }
 
-    if let Some(prior) = RegistryEntry::load_active(&rel.schema, &rel.table, column_name) {
+    for prior in crate::registry::source_entries(&rel.schema, &rel.table, column_name)
+        .into_iter()
+        .filter(|r| !challenger && r.state != "disabled")
+    {
         // A same-name table that was dropped and recreated leaves a stale
         // entry whose triggers/columns died with the old table. Quarantine it
         // and proceed; a genuinely live entry still refuses.
@@ -1174,18 +1349,47 @@ pub(crate) fn insert_registry_row(
     format: Option<&str>,
     index_mode: &str,
     chunk_spec: Option<&ChunkingSpec>,
+    is_primary: bool,
 ) -> i64 {
     Spi::run_with_args(
         "DELETE FROM postvec.registry
           WHERE table_schema = $1 AND table_name = $2
-            AND source_column = $3 AND state = 'disabled'",
+            AND source_column = $3 AND state = 'disabled'
+            AND (model = $4 OR ($5 AND is_primary AND chunking = 'none'))",
         &[
             plan.rel.schema.as_str().into(),
             plan.rel.table.as_str().into(),
             column_name.into(),
+            model.into(),
+            is_primary.into(),
         ],
     )
     .unwrap_or_else(|e| error!("postvec: clearing prior disabled entry failed: {e}"));
+
+    if chunk_spec.is_none() {
+        let retained_owner = "table_schema = $1 AND table_name = $2 AND vector_column = $3
+                              AND chunking = 'none' AND state = 'disabled' AND owns_vector_column";
+        let args = [
+            plan.rel.schema.as_str().into(),
+            plan.rel.table.as_str().into(),
+            plan.vec_col.as_str().into(),
+        ];
+        if Spi::get_one_with_args::<bool>(
+            &format!("SELECT EXISTS(SELECT FROM postvec.registry WHERE {retained_owner})"),
+            &args,
+        )
+        .unwrap()
+        .unwrap_or(false)
+        {
+            Spi::run_with_args(
+                &format!(
+                    "UPDATE postvec.registry SET owns_vector_column = false WHERE {retained_owner}"
+                ),
+                &args,
+            )
+            .unwrap();
+        }
+    }
 
     let tbl = format!("{}.{}", plan.rel.schema, plan.rel.table);
     let vec_col = plan.vec_col.clone();
@@ -1210,9 +1414,9 @@ pub(crate) fn insert_registry_row(
                   distance, trigger_mode, backfill_mode, owns_vector_column, format,
                   index_mode, chunking, chunk_size, chunk_overlap,
                   destination_schema, destination_table, destination_view,
-                  destination_token)
+                  destination_token, is_primary)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::regconfig,$11,$12,$13,$14,$15,$16,
-                     $17,$18,$19,$20,$21,$22,$23,$24)
+                     $17,$18,$19,$20,$21,$22,$23,$24,$25)
              RETURNING id",
             &[
                 plan.rel.schema.as_str().into(),
@@ -1239,6 +1443,7 @@ pub(crate) fn insert_registry_row(
                 dest_table.as_deref().into(),
                 dest_view.as_deref().into(),
                 dest_token.as_deref().into(),
+                is_primary.into(),
             ],
         )
         .unwrap()
@@ -1746,7 +1951,12 @@ fn enable(
     );
     let recursive = chunk_spec.is_some();
     if if_not_exists {
-        if let Some(prior) = RegistryEntry::load_active(&rel.schema, &rel.table, column_name) {
+        if let Some(prior) =
+            crate::registry::search_entry(&rel.schema, &rel.table, column_name, Some(model))
+                .or_else(|| {
+                    crate::registry::search_entry(&rel.schema, &rel.table, column_name, None)
+                })
+        {
             if prior.missing_dependency(&[]).is_none() && !prior.triggers_missing() {
                 let spec = chunk_spec.as_ref();
                 return existing_entry_id(
@@ -1780,6 +1990,7 @@ fn enable(
         trigger_mode == "statement",
         Origin::Created,
         recursive,
+        false,
     );
     let (vec_col, dim) = (plan.vec_col.clone(), plan.dim);
     // Informed consent before any DDL: the moment this column is declared,
@@ -1825,6 +2036,7 @@ fn enable(
         vf.format.as_deref(),
         &index_mode,
         chunk_spec.as_ref(),
+        true,
     );
 
     let entry = RegistryEntry::load(id).expect("registry entry just inserted");
@@ -1955,7 +2167,10 @@ fn adopt(
 
     // Promotion / already-enabled handling. A stale prior entry (its
     // relation identity gone) is quarantined and adoption proceeds fresh.
-    if let Some(prior) = RegistryEntry::load_active(&rel.schema, &rel.table, column_name) {
+    if let Some(prior) =
+        crate::registry::search_entry(&rel.schema, &rel.table, column_name, Some(model))
+            .or_else(|| crate::registry::search_entry(&rel.schema, &rel.table, column_name, None))
+    {
         let stale = prior.missing_dependency(&[]).or_else(|| {
             prior
                 .triggers_missing()
@@ -2015,6 +2230,7 @@ fn adopt(
         fts_config,
         sync && trigger_mode == "statement",
         Origin::Adopted,
+        false,
         false,
     );
     // On initial adoption a template is also a provenance assertion about
@@ -2076,6 +2292,7 @@ fn adopt(
         vf.format.as_deref(),
         &index_mode,
         None,
+        true,
     );
     let entry = RegistryEntry::load(id).expect("registry entry just inserted");
 
@@ -2517,13 +2734,18 @@ fn set_format(relation: &str, column_name: &str, format: Option<&str>) {
     .unwrap_or_else(|e| error!("postvec: locking the relation for set_format failed: {e}"));
 
     // Load after the lock, so the entry facts cannot drift under us.
-    let entry =
-        RegistryEntry::load_active(&rel.schema, &rel.table, column_name).unwrap_or_else(|| {
-            error!(
-                "postvec: {}.{}.{column_name} is not enabled",
-                rel.schema, rel.table
-            )
-        });
+    let entry = crate::registry::require_single_source_entry(
+        &rel.schema,
+        &rel.table,
+        column_name,
+        "set_format",
+    )
+    .unwrap_or_else(|| {
+        error!(
+            "postvec: {}.{}.{column_name} is not enabled",
+            rel.schema, rel.table
+        )
+    });
     if entry.state != "active" {
         error!(
             "postvec: {}.{}.{column_name} is in state {:?}; set_format() requires an active \
@@ -3215,16 +3437,33 @@ pub(crate) fn build_vector_index(id: i64, qtable: &str, vec_col: &str, dim: i32,
 /// documented repair path after a failed automatic build.
 #[pg_extern]
 fn create_vector_index(relation: &str, column_name: &str) {
+    create_vector_index_impl(relation, column_name, None)
+}
+
+#[pg_extern]
+fn create_vector_index_model(relation: &str, column_name: &str, model: &str) {
+    crate::registry::check_legacy_execute("postvec.create_vector_index(text,text)");
+    create_vector_index_impl(relation, column_name, Some(model))
+}
+
+fn create_vector_index_impl(relation: &str, column_name: &str, model: Option<&str>) {
     apply_ddl_lock_timeout();
     let rel = resolve_relation(relation);
     assert_owner(&rel);
+    Spi::run(&format!(
+        "LOCK TABLE {}.{} IN ACCESS SHARE MODE",
+        quote_ident(&rel.schema),
+        quote_ident(&rel.table)
+    ))
+    .unwrap();
     let entry =
-        RegistryEntry::load_active(&rel.schema, &rel.table, column_name).unwrap_or_else(|| {
-            error!(
-                "postvec: {}.{}.{column_name} is not enabled",
-                rel.schema, rel.table
-            )
-        });
+        crate::registry::select_source_entry(&rel.schema, &rel.table, column_name, model, false)
+            .unwrap_or_else(|| {
+                error!(
+                    "postvec: {}.{}.{column_name} is not enabled",
+                    rel.schema, rel.table
+                )
+            });
     ensure_vector_index(&entry);
     log!(
         "postvec: vector index verified/built for {}.{}.{column_name} ({} distance)",
@@ -3335,6 +3574,34 @@ fn disable(
     drop_column: default!(bool, false),
     drop_destination: default!(bool, false),
 ) {
+    disable_impl(relation, column_name, drop_column, drop_destination, None)
+}
+
+#[pg_extern]
+fn disable_model(
+    relation: &str,
+    column_name: &str,
+    model: &str,
+    drop_column: default!(bool, false),
+    drop_destination: default!(bool, false),
+) {
+    crate::registry::check_legacy_execute("postvec.disable(text,text,boolean,boolean)");
+    disable_impl(
+        relation,
+        column_name,
+        drop_column,
+        drop_destination,
+        Some(model),
+    )
+}
+
+fn disable_impl(
+    relation: &str,
+    column_name: &str,
+    drop_column: bool,
+    drop_destination: bool,
+    model: Option<&str>,
+) {
     apply_ddl_lock_timeout();
     // A vanished source with a retained destination still needs a teardown
     // verb; route it through the registry instead of failing on name
@@ -3344,10 +3611,14 @@ fn disable(
             .unwrap()
             .unwrap_or(true);
     if missing {
+        if model.is_some() {
+            error!("postvec: relation {relation:?} does not exist");
+        }
         return disable_orphaned_entry(relation, column_name, drop_destination);
     }
     let rel = resolve_relation(relation);
     assert_owner(&rel);
+    lock_source(&rel);
 
     // Idempotent: find the entry in any state so an already-disabled entry
     // can still have its shadow column dropped via drop_column — or, for a
@@ -3355,18 +3626,30 @@ fn disable(
     // Disable first, reclaim the space later, without reaching for the
     // fleet-wide uninstall().
     let entry =
-        RegistryEntry::load_any(&rel.schema, &rel.table, column_name).unwrap_or_else(|| {
-            error!(
-                "postvec: {}.{}.{column_name} is not enabled",
-                rel.schema, rel.table
-            )
-        });
+        crate::registry::select_source_entry(&rel.schema, &rel.table, column_name, model, true)
+            .unwrap_or_else(|| {
+                error!(
+                    "postvec: {}.{}.{column_name} is not enabled",
+                    rel.schema, rel.table
+                )
+            });
     if entry.state == "migrating" {
         error!(
             "postvec: {}.{}.{column_name} has a migration in progress; finalize or abort it \
              first (see postvec.migration_status())",
             rel.schema, rel.table
         );
+    }
+    if crate::registry::search_entry(&rel.schema, &rel.table, column_name, None)
+        .is_some_and(|primary| primary.id == entry.id)
+        && crate::registry::source_entries(&rel.schema, &rel.table, column_name)
+            .iter()
+            .any(|other| other.id != entry.id && other.state != "disabled")
+    {
+        error!("postvec: promote another model before disabling the primary");
+    }
+    if crate::api::migrate::has_running_seed_from(entry.id) {
+        error!("postvec: finish or abort the conversion fill using this model first");
     }
     // Each destructive flag belongs to exactly one mode; the wrong one is
     // an error, never a silent no-op.
@@ -3410,6 +3693,9 @@ fn disable(
     let id = entry.id;
     let qtable = format!("{}.{}", quote_ident(&rel.schema), quote_ident(&rel.table));
 
+    if crate::api::migrate::has_abortable_seed(id) {
+        crate::api::migrate::stop_seeds_for(id, false);
+    }
     teardown_entry_objects(&entry, true);
 
     Spi::run_with_args(
@@ -3517,7 +3803,8 @@ fn uninstall(drop_columns: default!(bool, false), drop_destinations: default!(bo
                 .select(
                     "SELECT DISTINCT new_column FROM postvec.migrations
                       WHERE registry_id = $1
-                        AND state IN ('running','awaiting_finalize','failed')",
+                        AND state IN ('running','awaiting_finalize','failed')
+                        AND (resolved_via ? 'seed_from') IS NOT TRUE",
                     None,
                     &[id.into()],
                 )
@@ -3623,6 +3910,30 @@ fn retry_dead(
     column_name: &str,
     dead_ids: default!(Option<Vec<Option<i64>>>, "NULL"),
 ) -> i64 {
+    retry_dead_impl(relation, column_name, dead_ids, None)
+}
+
+#[pg_extern(security_definer)]
+#[search_path(pg_catalog, pg_temp)]
+fn retry_dead_model(
+    relation: pgrx::PgRelation,
+    column_name: &str,
+    model: &str,
+    dead_ids: default!(Option<Vec<Option<i64>>>, "NULL"),
+) -> i64 {
+    crate::registry::check_legacy_execute_as(
+        "postvec.retry_dead(regclass,text,bigint[])",
+        unsafe { pg_sys::GetOuterUserId() },
+    );
+    retry_dead_impl(relation, column_name, dead_ids, Some(model))
+}
+
+fn retry_dead_impl(
+    relation: pgrx::PgRelation,
+    column_name: &str,
+    dead_ids: Option<Vec<Option<i64>>>,
+    model: Option<&str>,
+) -> i64 {
     apply_ddl_lock_timeout();
     let rel_oid = relation.oid();
     let invoker = unsafe { pg_sys::GetOuterUserId() };
@@ -3668,9 +3979,10 @@ fn retry_dead(
         );
     }
 
-    let entry = RegistryEntry::load_any(&schema, &table, column_name).unwrap_or_else(|| {
-        error!("postvec: {schema}.{table}.{column_name} is not enabled");
-    });
+    let entry = crate::registry::select_source_entry(&schema, &table, column_name, model, true)
+        .unwrap_or_else(|| {
+            error!("postvec: {schema}.{table}.{column_name} is not enabled");
+        });
     if entry.state != "active" {
         error!(
             "postvec: {schema}.{table}.{column_name} is in state {:?}; only active entries \
@@ -3925,6 +4237,50 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[pg_test]
+    fn ab_legacy_owner_can_adopt_and_disable_with_existing_grants() {
+        Spi::run("CREATE ROLE ab_operator;
+                  GRANT CREATE ON SCHEMA public TO ab_operator;
+                  GRANT INSERT, DELETE ON postvec.registry TO ab_operator;
+                  INSERT INTO postvec.models(name,model_type,target_model,target_dim,raw)
+                      VALUES ('ab_owner_model','embed','ab_owner_model',3,'{}');
+                  SET ROLE ab_operator;
+                  CREATE TABLE holdings (id integer PRIMARY KEY, body text, projection vector(3));
+                  SELECT postvec.adopt('holdings','body','projection','ab_owner_model',sync=>false,backfill=>'none');
+                  RESET ROLE;
+                  GRANT UPDATE(state) ON postvec.registry TO ab_operator;
+                  GRANT DELETE ON postvec.jobs, postvec.lexical_df, postvec.lexical_stats TO ab_operator;
+                  GRANT SELECT(registry_id) ON postvec.lexical_df, postvec.lexical_stats TO ab_operator;
+                  SET ROLE ab_operator;
+                  SELECT postvec.disable('holdings','body');
+                  RESET ROLE").unwrap();
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT state FROM postvec.registry WHERE table_name='holdings'",
+            )
+            .unwrap()
+            .as_deref(),
+            Some("disabled")
+        );
+    }
+
+    #[pg_test]
+    fn ab_adoption_revokes_the_retained_targets_old_ownership() {
+        seed_model("old-owner", 3);
+        Spi::run("CREATE TABLE transfer_docs (id bigint PRIMARY KEY, body text, other text);
+                  SELECT postvec.enable('transfer_docs','body','old-owner',backfill=>false);
+                  SELECT postvec.disable('transfer_docs','body');
+                  SELECT postvec.adopt('transfer_docs','other','body_semantic','old-owner',sync=>false,backfill=>'none')").unwrap();
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT owns_vector_column FROM postvec.registry WHERE table_name='transfer_docs' AND source_column='body'",
+        ).unwrap(), Some(false));
+        Spi::run("SELECT postvec.uninstall(drop_columns=>true)").unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(body_semantic) FROM transfer_docs").unwrap(),
+            Some(0)
+        );
     }
 
     #[pg_test]

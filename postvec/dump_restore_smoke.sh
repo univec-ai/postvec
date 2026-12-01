@@ -217,6 +217,45 @@ SQL
 
 echo "== postvec dump/restore smoke passed =="
 
+"$BIN/createdb" ab_src
+"${PSQL[@]}" -d ab_src <<'SQL'
+CREATE EXTENSION vector;
+CREATE EXTENSION postvec;
+INSERT INTO postvec.models (name, model_type, source_model, target_model, target_dim, raw)
+VALUES ('a','embed',NULL,'a',3,'{}'), ('b','embed',NULL,'b',3,'{}'), ('a-b','convert','a','b',3,'{}');
+CREATE TABLE trial_docs (id bigint PRIMARY KEY, body text);
+INSERT INTO trial_docs VALUES (1,'one'), (2,'two');
+SELECT postvec.enable('trial_docs','body','a',backfill=>false);
+UPDATE trial_docs SET body_semantic = CASE id WHEN 1 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END;
+SELECT postvec.add_model('trial_docs','body','b','body_b');
+UPDATE trial_docs SET body_b = CASE id WHEN 2 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END;
+SQL
+"$BIN/pg_dump" -d ab_src -f "$WORK/ab.sql"
+"$BIN/createdb" ab_dst
+"${PSQL[@]}" -d ab_dst -f "$WORK/ab.sql" >/dev/null
+"${PSQL[@]}" -d ab_dst <<'SQL'
+DO $$
+DECLARE a bigint; b bigint; mid bigint;
+BEGIN
+    SELECT id INTO STRICT a FROM postvec.registry WHERE model = 'a' AND is_primary;
+    SELECT id INTO STRICT b FROM postvec.registry WHERE model = 'b' AND NOT is_primary;
+    SELECT id INTO STRICT mid FROM postvec.migrations
+      WHERE registry_id = b AND state = 'running' AND (resolved_via->>'seed_from')::bigint = a;
+    IF (SELECT pk_value FROM postvec.search_with_vector('trial_docs','body',ARRAY[1,0,0]::real[],limit_n=>1))
+           IS DISTINCT FROM '1'
+       OR (SELECT pk_value FROM postvec.search_with_vector_model('trial_docs','body','b',ARRAY[1,0,0]::real[],limit_n=>1))
+           IS DISTINCT FROM '2' THEN
+        RAISE EXCEPTION 'restored model selection changed';
+    END IF;
+    UPDATE trial_docs SET body = 'edited' WHERE id = 1;
+    IF (SELECT count(DISTINCT registry_id) FROM postvec.jobs WHERE pk_value = '1') <> 2 THEN
+        RAISE EXCEPTION 'restored arms did not both enqueue';
+    END IF;
+    PERFORM postvec.migration_abort(mid);
+END $$;
+SQL
+echo "== postvec A/B dump/restore smoke passed =="
+
 if [[ "${POSTVEC_TEST_MANAGED:-0}" == 1 ]]; then
     POSTVEC_MANAGED_TEST_DSN="postgresql://$(id -un)@localhost/postgres?host=${WORK}&port=${PORT}" \
     POSTVEC_MANAGED_TEST_EXTENSION=1 \

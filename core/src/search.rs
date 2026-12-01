@@ -61,6 +61,42 @@ fn fts_cte(
     )
 }
 
+fn semantic_candidates_sql(
+    entry: &RegistryEntry,
+    candidates: i32,
+    predicate: Option<&str>,
+    rank: bool,
+) -> String {
+    let table = entry.qualified_table();
+    let d = SEARCH_ALIAS;
+    let pk = entry.pk_text_expr(d);
+    let vec = quote_ident(&entry.vector_column);
+    let (target, query) = semantic_match_exprs(entry, d);
+    let op = crate::registry::distance_op(&entry.distance);
+    let distance = format!("{target} {op} {query}");
+    let rank = if rank {
+        format!(", row_number() OVER (ORDER BY {distance}) AS rank_sem")
+    } else {
+        String::new()
+    };
+    let filter = predicate.map(|p| format!(" AND ({p})")).unwrap_or_default();
+    format!(
+        "SELECT {pk} AS pk, ({distance})::float8 AS dist{rank}
+           FROM {table} {d}
+          WHERE {d}.{vec} IS NOT NULL{filter}
+          ORDER BY {distance}
+          LIMIT {candidates}"
+    )
+}
+
+pub fn semantic_keys_sql(entry: &RegistryEntry, limit_n: i32, predicate: Option<&str>) -> String {
+    let nearest = semantic_candidates_sql(entry, (limit_n * 4).max(50), predicate, false);
+    format!(
+        "WITH nearest AS MATERIALIZED ({nearest})
+         SELECT pk FROM nearest ORDER BY dist, pk LIMIT {limit_n}"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn hybrid_rows_sql(
     entry: &RegistryEntry,
@@ -75,9 +111,6 @@ pub fn hybrid_rows_sql(
     let d = SEARCH_ALIAS;
     let pk = entry.pk_text_expr(d);
     let col = format!("{d}.{}", quote_ident(&entry.source_column));
-    let vec = format!("{d}.{}", quote_ident(&entry.vector_column));
-    let (sem, qparam) = semantic_match_exprs(entry, d);
-    let op = crate::registry::distance_op(&entry.distance);
     let cfg = quote_literal(&entry.fts_config);
     let w = f64::from(weight);
     let k = rrf_k.max(1);
@@ -97,16 +130,10 @@ pub fn hybrid_rows_sql(
     );
 
     if has_vector {
+        let semantic = semantic_candidates_sql(entry, candidates, predicate, true);
         format!(
             "WITH {prep},
-             semantic AS (
-                 SELECT {pk} AS pk, ({sem} {op} {qparam})::float8 AS dist,
-                        row_number() OVER (ORDER BY {sem} {op} {qparam}) AS rank_sem
-                   FROM {tbl} {d}
-                  WHERE {vec} IS NOT NULL{fpred}
-                  ORDER BY {sem} {op} {qparam}
-                  LIMIT {candidates}
-             ),
+             semantic AS ({semantic}),
              {fts_cte},
              fused AS (
                  SELECT COALESCE(s.pk, f.pk) AS pk,
