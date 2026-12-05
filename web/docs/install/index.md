@@ -22,3 +22,5 @@ Installation stages:
 | pgai or pg_vectorize pipeline | [Coming from pgai](/docs/from-pgai) |
 
 Self-hosted needs pgvector >= 0.8, superuser and a host that can set `shared_preload_libraries = 'postvec'` and restart. If preload is still pending, `SELECT postvec.start_worker()` runs the worker until the next server restart.
+
+A/B testing (`add_model`, `compare`, `promote`) is extension-only and needs release 0.7.0-1. File names on this page come from the release the site is published with. When they name an older file, install the 0.7.0-1 CLI and extension together and follow the [upgrade](/docs/install/upgrade). The [A/B guide](/docs/guides/ab-testing#install) names the image.

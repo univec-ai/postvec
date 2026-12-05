@@ -129,6 +129,7 @@ An existing cluster uses [packages](/docs/install/packages) then
 [configure](/docs/install/setup). RDS, Aurora, Cloud SQL, Azure,
 Supabase and Neon use [managed PostgreSQL](/docs/server/managed).
 
+- [A/B test a second model](/docs/guides/ab-testing)
 - [SQL functions](/docs/guides/)
 - [BM25](/docs/guides/bm25)
 - [Eventual consistency](/docs/concepts/consistency)

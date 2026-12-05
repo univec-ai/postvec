@@ -62,6 +62,21 @@ version of every member, which names a node that was skipped.
 PostgreSQL has no general extension downgrade. Restore the pre-upgrade
 backup, or follow the release's rollback note if it has one.
 
+## 0.6.0 to 0.7.0
+
+The 0.7.0 update script adds A/B testing on the PostgreSQL extension: `add_model`, `promote`, `compare` and the `_model` variants of search, index, retry and disable. The extension package depends on `postvec-cli` from the same release. The commands above install that CLI package and the extension package together, then restart. Run `ALTER EXTENSION postvec UPDATE` in every database that has the extension.
+
+Until that update, `postvec.version()` can read `0.7.0` while the installed SQL is still 0.6.0 and `add_model` is absent. After it, both versions are `0.7.0`:
+
+```sql
+SELECT postvec.version() AS binary,
+       extversion
+  FROM pg_extension
+ WHERE extname = 'postvec';
+```
+
+[A/B testing](/docs/guides/ab-testing#install) shows the 0.7.0-1 image and a short demo. `add_model`, `promote` and `compare` are extension-only.
+
 ## Version alignment
 
 :::: danger Shipped upgrades require matching library and SQL changes

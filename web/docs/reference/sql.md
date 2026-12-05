@@ -45,8 +45,8 @@ rule applies to the optional `labels` relation in `compare()`.
 | `start_worker()` | `bool`; superuser. Starts this database's worker without `shared_preload_libraries`; false if one is running. A crash restarts it; a server restart re-creates it only through the preload path |
 | `version()` / `build_info()` | `text` / `jsonb` |
 
-`add_model()`, `promote()`, `compare()` and the model-specific functions below apply to the extension.
-`compare()` requires an explicit EXECUTE grant and permission to execute `search()`. See [A/B testing](/docs/guides/ab-testing).
+`add_model()`, `promote()`, `compare()` and the model-specific functions below are extension-only, from postvec 0.7.0. See [A/B testing](/docs/guides/ab-testing) for the install, the fill choice and a runnable demo.
+`compare()` requires an explicit EXECUTE grant and permission to execute `search()`. Omit `labels` and the recall and nDCG columns are null. Overlap@k and rank-biased overlap still return. `promote()` sets `is_primary` on the named model, which is what `search()` and `search_with_vector()` read.
 
 | Model-specific extension function | Returns |
 |---|---|
@@ -62,7 +62,7 @@ Existing grants and revocations on the original SQL signatures apply after an up
 Guides: [enable](/docs/guides/enable), [adopt](/docs/guides/adopt),
 [search](/docs/guides/search), [BM25](/docs/guides/bm25),
 [filters](/docs/guides/filters), [templates](/docs/guides/templates),
-[chunking](/docs/guides/chunking), [migrate](/docs/guides/migrate),
+[chunking](/docs/guides/chunking), [A/B testing](/docs/guides/ab-testing), [migrate](/docs/guides/migrate),
 [indexes](/docs/guides/indexes), [retry](/docs/guides/retry).
 
 ## Option values
@@ -74,6 +74,7 @@ Guides: [enable](/docs/guides/enable), [adopt](/docs/guides/adopt),
 | `backfill_mode` | `queue` (default), `cursor`; a `queue` backfill over a table holding more than 1,000,000 rows is refused, leaving the queue empty |
 | `adopt.backfill` | `missing` (default), `all`, `none` |
 | `index_mode` | `manual` (default), `immediate`, `auto` |
+| `add_model.fill` | `convert` (default) translates existing incumbent vectors through a converter, then embeds gaps with the challenger. `embed` re-embeds the source text |
 | `migrate.strategy` | `convert` (default), `reembed`, `auto` |
 | `migrate.reindex` | `manual` (default), `blocking` |
 | `chunking` | `none` (default), `recursive` |
@@ -115,9 +116,10 @@ function names. Four calls behave differently:
 - `refresh_models()` returns `void` and notifies the worker, which refreshes the
   cache.
 
-`search_with_vector()`, the lifecycle verbs, `stats()` and `status()` run as
-printed above, except that `worker_alive` means a beat less than 30 seconds
-old.
+`search_with_vector()`, `enable()`, `adopt()`, `disable()`, `set_format()`,
+`migrate()`, `create_vector_index()`, `refresh_lexical_stats()`, `stats()` and
+`status()` run as printed above, except that `worker_alive` means a beat less
+than 30 seconds old.
 
 A managed host has no GUCs and no `postvec setup`. Host-side settings come from
 the `managed[]` block of the postvec-server config file; `postvec.settings` holds

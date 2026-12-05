@@ -65,6 +65,17 @@ const tabs: Tab[] = [
     href: "/docs/guides/migrate",
     linkText: "Migrate guide",
   },
+  {
+    id: "ab",
+    label: "compare()",
+    title: "Compare a second model",
+    body:
+      "compare() scores sentence-transformers-all-minilm-l6-v2 and baai-bge-base-en-v1.5 on the same queries. search() keeps reading the incumbent until promote() moves the default. Both columns stay synced after promotion.",
+    expect:
+      "One row: query_index 1, overlap 1.0000, rbo 1.0000 and keys 1, 2, 5 on both arms.",
+    href: "/docs/guides/ab-testing",
+    linkText: "A/B testing guide",
+  },
 ];
 
 const active = ref(tabs[0].id);
@@ -463,7 +474,7 @@ onBeforeUnmount(() => {
           changes.
         </p>
 
-        <div class="try">
+        <div v-if="active !== 'ab'" class="try">
           <div class="try__head">
             <p class="try__label">Local setup</p>
             <p class="try__hint">
@@ -472,6 +483,19 @@ onBeforeUnmount(() => {
             </p>
           </div>
           <PgSnippet id="docker-quickstart" />
+        </div>
+        <div v-else class="try">
+          <div class="try__head">
+            <p class="try__label">A/B setup</p>
+            <p class="try__hint">
+              These statements need the PostgreSQL extension at 0.7.0, with
+              sentence-transformers-all-minilm-l6-v2 and baai-bge-base-en-v1.5
+              loaded and both vector columns filled. The
+              <a :href="withBase('/docs/guides/ab-testing#demo')">A/B testing guide</a>
+              has that container, the model pull and the readiness check.
+              Run it before the SQL below.
+            </p>
+          </div>
         </div>
 
         <div class="tabs">
@@ -553,7 +577,9 @@ onBeforeUnmount(() => {
             <p>
               When a compatible converter is available, translate the stored
               vectors, test retrieval quality on your data, then complete the
-              migration.
+              migration. To keep the current model in service while you measure
+              a second one,
+              <a :href="withBase('/docs/guides/ab-testing')">run an A/B test</a>.
             </p>
           </div>
         </div>
@@ -689,6 +715,10 @@ onBeforeUnmount(() => {
             </a>
             <a :href="withBase('/docs/guides/search')">Search and filters</a>
             <a :href="withBase('/docs/guides/migrate')">Migrate in place</a>
+            <a :href="withBase('/docs/guides/ab-testing')">
+              A/B test models
+              <small>a second synced column, then promote or discard</small>
+            </a>
             <a :href="withBase('/docs/guides/bridge')">Search a retired space</a>
             <a :href="withBase('/docs/guides/status')">Observe the worker</a>
           </div>

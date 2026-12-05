@@ -17,6 +17,8 @@ Existing self-hosted cluster: [packages](/docs/install/packages). RDS,
 Aurora, Cloud SQL, Azure, Supabase, Neon: [managed PostgreSQL](/docs/server/managed).
 Tags: [downloads](/download).
 
+The tags on this page come from the release the site is published with. A/B testing needs release 0.7.0-1. The [A/B guide](/docs/guides/ab-testing#install) names `ghcr.io/univec-ai/postvec:0.7.0-1-pg18-local` and the upgrade from 0.6.0.
+
 ## Local (all-in-one)
 
 <PgSnippet

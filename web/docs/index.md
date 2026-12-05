@@ -16,6 +16,7 @@ Qualify every call: `postvec.enable(...)`, `postvec.search(...)`.
 | A text column with no vectors | [`enable()`](/docs/guides/enable) creates the shadow column and queues existing rows |
 | A column that already holds vectors | [`adopt()`](/docs/guides/adopt) registers it and keeps the stored bytes |
 | A stored model to replace | [`migrate()`](/docs/guides/migrate) converts vectors in place, or re-embeds them |
+| A second model to measure first | [`add_model()`](/docs/guides/ab-testing) keeps both columns synced. [`promote()`](/docs/guides/ab-testing) chooses which one `search()` reads |
 
 The bundled MiniLM model runs locally. A column can also use a hosted embedding API (OpenAI, Cohere, Amazon Bedrock, Gemini, Mistral, OpenRouter or UniVec). The key stays in the inference layer. [External providers](/docs/models/providers).
 
@@ -56,6 +57,7 @@ SQL, the job queue and the sync behaviour are identical in both modes. Use postv
 
 | Feature | Guide |
 |---|---|
+| A second embedding model on one column | [A/B testing](/docs/guides/ab-testing), in postvec 0.7.0 |
 | Recursive chunking for long documents | [Chunking](/docs/guides/chunking) |
 | Typed metadata filters | [Filters](/docs/guides/filters) |
 | Embedding templates over several columns | [Templates](/docs/guides/templates) |

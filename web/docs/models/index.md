@@ -122,7 +122,11 @@ descriptors, but performs no engine load and no SQL refresh.
 ## Bundled model
 
 The extras package and the local image ship `sentence-transformers-all-minilm-l6-v2`
-(384-d). It is package-owned, so `model rm` leaves it in place.
+(384-d). It is package-owned, so `model rm` leaves it in place. A second
+embedder, pulled and activated the same way, is what
+[`add_model()`](/docs/guides/ab-testing) compares against that column.
+When `postvec.embedded_models` lists models, include the new name. The
+engine loads the names on that list.
 
 ## Model revisions
 

@@ -10,9 +10,10 @@ Supabase, Neon and similar hosts that load no third-party `.so`.
 `postvec-server` installs a plain SQL schema, runs the sync worker and
 optionally proxies single-call `search(text)`.
 
-SQL is the same surface as the extension: `enable()`, `adopt()`,
-`search()`, chunking, `migrate()`. Models, provider keys and the
-inference engine live on the server host.
+SQL for `enable()`, `adopt()`, `search()`, chunking and `migrate()`
+matches the extension. Models, provider keys and the inference engine
+live on the server host. `add_model()`, `promote()` and `compare()` are
+extension-only from postvec 0.7.0.
 
 Installation stages:
 

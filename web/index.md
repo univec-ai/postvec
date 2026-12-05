@@ -67,4 +67,20 @@ SELECT postvec.migration_finalize(:migration_id);
 ```
 
   </template>
+  <template #ab>
+
+```sql
+SELECT query_index,
+       round(overlap_at_k::numeric, 4) AS overlap,
+       round(rbo_at_k::numeric, 4) AS rbo,
+       pks_a, pks_b
+  FROM postvec.compare(
+         'public.docs', 'body',
+         ARRAY['reset a forgotten password'],
+         model_b => 'baai-bge-base-en-v1.5',
+         limit_n => 3
+       );
+```
+
+  </template>
 </HomePage>
