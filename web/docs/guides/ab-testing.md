@@ -42,7 +42,7 @@ Wait until cursor backfills and both queues have drained. Check failed jobs and 
 Use the same query set, role and visible corpus for both models. Freeze writes for the measurement if you need repeatable results. `compare()` batches query embeddings per model and returns each arm's ordered semantic results. A failed embedding fails the comparison. Pass 1 to 128 queries and a `limit_n` of 1 to 100.
 
 ```sql
-SELECT query_index, query, overlap_at_k, pks_a, pks_b
+SELECT query_index, query, overlap_at_k, rbo_at_k, pks_a, pks_b
 FROM postvec.compare(
   'public.docs', 'body',
   ARRAY['reset password', 'recover an account'],
@@ -51,25 +51,46 @@ FROM postvec.compare(
 );
 ```
 
-Omit `model_a` to use the incumbent. Overlap@k is the number of shared document keys divided by the requested k. Short lists can therefore have overlap below 1 even when they match. Use labelled relevance to decide which model retrieved more relevant documents. For example, with `relevance(query, pk_value)` holding one row per relevant document, compute recall at 10 for B:
+Omit `model_a` to use the incumbent. Overlap@k divides the number of shared document keys by the requested k. Short lists can score below 1 even when they match. `rbo_at_k` measures agreement in rank order by weighting prefix overlaps with weights `0.9^(depth - 1)` and dividing by the sum of those weights. Depth runs through the longer returned list, up to k. Depths beyond 30 carry less than 5% of the weight at k=100. Two identical nonempty lists score 1. Two empty lists score 0.
+
+Pass a label table with a one-based whole-number `query_index` for the query's position in this call. For a single-column key, use its own type or a compatible PostgreSQL type. For example, a `bigint` label of `1` matches a `numeric` key of `1.00`. You can also use `text` or `varchar` with the exact key returned by search, including lowercase letters in rendered UUIDs. Use this text form for composite keys. Give each query and document pair one row with a non-NULL key. The optional `grade` defaults to 1 when absent. Use a numeric column containing whole numbers from 0 to 2147483647. Zero means irrelevant, and a higher grade means more relevant.
 
 ```sql
-WITH experiment AS (
-  SELECT * FROM postvec.compare(
-    'public.docs', 'body', ARRAY['reset password', 'recover an account'],
-    model_b => 'challenger-model', limit_n => 10
-  )
-)
-SELECT e.query_index,
-       count(*) FILTER (WHERE r.pk_value = ANY(e.pks_b))::float8 / count(*) AS recall_at_10
-FROM experiment AS e
-JOIN relevance AS r USING (query)
-GROUP BY e.query_index;
+CREATE TEMP TABLE relevance (
+  query_index bigint,
+  pk_value bigint,
+  grade integer NOT NULL CHECK (grade >= 0),
+  PRIMARY KEY (query_index, pk_value)
+);
+INSERT INTO relevance VALUES (1, 42, 2), (1, 73, 1), (2, 73, 1);
+
+SELECT query_index, recall_at_k_a, recall_at_k_b, ndcg_at_k_a, ndcg_at_k_b
+FROM postvec.compare(
+  'public.docs', 'body', ARRAY['reset password', 'recover an account'],
+  model_b => 'challenger-model', limit_n => 10, labels => 'relevance'
+);
 ```
 
-An administrator can grant the evaluation role EXECUTE on `postvec.compare(text,text,text[],text,text,integer,jsonb)`. The comparison uses the caller's access to the source rows.
+Recall divides the number of retrieved keys with positive grades by the number of labelled keys with positive grades for the query. nDCG discounts each grade by `log2(rank + 1)` and divides the total by the best possible discounted total at k. An unlabelled key has grade zero. All four relevance scores are NULL for a query with no positive labels. Labels outside the batch are ignored. When you use a filter or row-level security, scope the labels to the corpus being evaluated. Every visible positive label in the batch contributes to the denominator.
+
+An administrator can grant the evaluation role EXECUTE on `postvec.compare(text,text,text[],text,text,integer,jsonb,regclass)`. The comparison uses the caller's access to the source rows and labels.
 
 To evaluate the hybrid search you serve in production, run paired `search_model()` calls with identical settings and each model name. Set `postvec.search_degrade_to_fts = off` for the evaluation transaction so failed query embeddings surface as errors. Use the same typed filter on each arm.
+
+## Measured conversion example
+
+We compared GTE-large-en-v1.5 with Arctic-embed-l-v2.0 using BEIR test relevance labels and exact cosine search. The converted arm used the production GTE-to-Arctic converter for document vectors. Both Arctic arms used native Arctic query embeddings of unprefixed text. Postvec's local gRPC route does not apply query templates. A search of the converter research repository's dataset inventory and text files found no SCIDOCS or FiQA entries. Membership in the original training export remains unverified.
+
+Each score triple gives nDCG@10, recall@10 and recall@100. The gap uses the measured native Arctic nDCG@10 as its baseline.
+
+| Dataset and native precision | GTE | Converted Arctic | Native Arctic | nDCG@10 gap |
+| --- | --- | --- | --- | ---: |
+| SCIDOCS, FP32 | 0.2634 / 0.2816 / 0.5862 | 0.1838 / 0.1956 / 0.4288 | 0.1860 / 0.1993 / 0.4272 | -1.18% |
+| FiQA, FP16 | 0.6316 / 0.7266 / 0.9122 | 0.4487 / 0.5140 / 0.7743 | 0.3829 / 0.4442 / 0.7164 | +17.17% |
+
+Snowflake's model card reports 0.2024 for SCIDOCS and 0.4549 for FiQA and shows prefixed queries in its reference recipe. The FiQA gap depends on the lower native baseline measured in this run. The effects of the query prefix and FP16 precision were unmeasured. [Arctic model card](https://huggingface.co/Snowflake/snowflake-arctic-embed-l-v2.0/blob/ac6544c8a46e00af67e330e85a9028c66b8cfd9a/README.md)
+
+GTE led both fills on both headline datasets and on the SciFact and NFCorpus smoke runs. The Quora attempt stopped before scoring. Its corpus texts were likely seen in converter training.
 
 ## Promote or discard
 

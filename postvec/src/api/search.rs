@@ -7,6 +7,8 @@
 //! All SQL is built with `format('%I'/'%L')`-equivalent quoting. Ranks are
 //! fused as `w/(k+rank_sem) + (1-w)/(k+rank_fts)`.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::api::embed::embed_texts;
 use crate::api::registry::{resolve_relation, RelInfo};
 use crate::gucs;
@@ -1004,7 +1006,7 @@ fn search_with_vector_impl<'a>(
 }
 
 #[pg_extern]
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn compare(
     relation: &str,
     column_name: &str,
@@ -1013,6 +1015,7 @@ fn compare(
     model_a: default!(Option<&str>, "NULL"),
     limit_n: default!(i32, 10),
     filter: default!(Option<JsonB>, "NULL"),
+    labels: default!(Option<pgrx::PgRelation>, "NULL"),
 ) -> TableIterator<
     'static,
     (
@@ -1021,6 +1024,11 @@ fn compare(
         name!(overlap_at_k, f64),
         name!(pks_a, Vec<String>),
         name!(pks_b, Vec<String>),
+        name!(rbo_at_k, f64),
+        name!(recall_at_k_a, Option<f64>),
+        name!(recall_at_k_b, Option<f64>),
+        name!(ndcg_at_k_a, Option<f64>),
+        name!(ndcg_at_k_b, Option<f64>),
     ),
 > {
     crate::registry::check_legacy_execute(
@@ -1058,6 +1066,7 @@ fn compare(
         error!("postvec: compare() requires column-mode entries");
     }
     let rendered = render_filter(rel.oid, SEARCH_ALIAS, filter.as_ref().map(|j| &j.0), 2);
+    let labels = comparison_labels(labels, queries.len() as i32, &rel, &a);
     let embed = |entry: &RegistryEntry| {
         let vectors = embed_texts(
             &queries,
@@ -1082,10 +1091,362 @@ fn compare(
         vectors,
         limit_n,
         &rendered,
+        labels,
     ))
 }
 
-type ComparisonRow = (i32, String, f64, Vec<String>, Vec<String>);
+#[allow(clippy::type_complexity)]
+type ComparisonRow = (
+    i32,
+    String,
+    f64,
+    Vec<String>,
+    Vec<String>,
+    f64,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+);
+
+#[derive(Clone, Default)]
+struct LabelGrades {
+    ranked_keys: HashMap<String, i32>,
+    missing_keys: Vec<i32>,
+}
+
+// Use the primary key's equality operators and the same implicit coercion
+// check as PostgreSQL uses when adding a foreign key.
+fn primary_label_equality(
+    opclass: pg_sys::Oid,
+    doc: pg_sys::Oid,
+    label: pg_sys::Oid,
+) -> pg_sys::Oid {
+    unsafe {
+        let family = pg_sys::get_opclass_family(opclass);
+        let input = pg_sys::get_opclass_input_type(opclass);
+        let strategy = pg_sys::BTEqualStrategyNumber as i16;
+        let label_base = pg_sys::getBaseType(label);
+        let cross = pg_sys::get_opfamily_member(family, input, label_base, strategy);
+        if cross != pg_sys::Oid::INVALID
+            && pg_sys::get_opfamily_member(family, label_base, label_base, strategy)
+                != pg_sys::Oid::INVALID
+        {
+            return cross;
+        }
+        if pg_sys::can_coerce_type(
+            2,
+            [doc, label].as_ptr(),
+            [input, input].as_ptr(),
+            pg_sys::CoercionContext::COERCION_IMPLICIT,
+        ) {
+            return pg_sys::get_opfamily_member(family, input, input, strategy);
+        }
+        pg_sys::Oid::INVALID
+    }
+}
+
+// Some built-in pairs widen the document key for comparison (bigint to
+// numeric, for example). Resolve that equality in pg_catalog so an
+// application operator cannot change the matching rules.
+fn builtin_label_equality(doc: pg_sys::Oid, label: pg_sys::Oid) -> pg_sys::Oid {
+    unsafe {
+        let name = pg_sys::lappend(
+            std::ptr::null_mut(),
+            pg_sys::makeString(pg_sys::pstrdup(c"pg_catalog".as_ptr())).cast(),
+        );
+        let name = pg_sys::lappend(
+            name,
+            pg_sys::makeString(pg_sys::pstrdup(c"=".as_ptr())).cast(),
+        );
+        let op = pg_sys::oper(std::ptr::null_mut(), name, doc, label, true, -1);
+        pg_sys::list_free_deep(name);
+        if op.is_null() {
+            return pg_sys::Oid::INVALID;
+        }
+        let oid = pg_sys::oprid(op);
+        pg_sys::ReleaseSysCache(op);
+        oid
+    }
+}
+
+fn label_operand(column: &str, from: pg_sys::Oid, to: pg_sys::Oid) -> String {
+    // Polymorphic operators take the concrete column type directly.
+    if from == to
+        || unsafe { pg_sys::get_typtype(to) } == pg_sys::TYPTYPE_PSEUDO as std::ffi::c_char
+    {
+        return column.into();
+    }
+    unsafe {
+        let name = pg_sys::format_type_be_qualified(to);
+        let operand = format!(
+            "{column}::{}",
+            std::ffi::CStr::from_ptr(name).to_str().unwrap()
+        );
+        pg_sys::pfree(name.cast());
+        operand
+    }
+}
+
+struct NativeLabelJoin {
+    rank_key: String,
+    label_operand: String,
+    predicate: String,
+}
+
+fn native_label_join(
+    labels: &pgrx::PgRelation,
+    rel: &RelInfo,
+    entry: &RegistryEntry,
+) -> Option<NativeLabelJoin> {
+    let [pk] = entry.pk_columns.as_slice() else {
+        return None;
+    };
+    let label_type = unsafe {
+        pg_sys::get_atttype(
+            labels.oid(),
+            pg_sys::get_attnum(labels.oid(), c"pk_value".as_ptr()),
+        )
+    };
+    if label_type == pg_sys::Oid::INVALID
+        || matches!(
+            unsafe { pg_sys::getBaseType(label_type) },
+            pg_sys::TEXTOID | pg_sys::VARCHAROID
+        )
+    {
+        // Exact-text labels also cover composite keys. A missing column
+        // is reported by the label SELECT.
+        return None;
+    }
+    let doc_pk = std::ffi::CString::new(pk.as_str()).unwrap();
+    let doc_type =
+        unsafe { pg_sys::get_atttype(rel.oid, pg_sys::get_attnum(rel.oid, doc_pk.as_ptr())) };
+    if doc_type == pg_sys::Oid::INVALID
+        || matches!(
+            unsafe { pg_sys::getBaseType(doc_type) },
+            pg_sys::TEXTOID | pg_sys::VARCHAROID
+        )
+    {
+        return None;
+    }
+    let Some((opclass, builtin, collation)) = Spi::connect(|client| {
+        let rows = client
+            .select(
+                "SELECT oc.oid, ns.nspname = 'pg_catalog' AND fns.nspname = 'pg_catalog',
+                        CASE WHEN c.oid IS NOT NULL
+                             THEN pg_catalog.format('%I.%I', cns.nspname, c.collname) END
+                 FROM pg_catalog.pg_index i
+                 JOIN pg_catalog.pg_opclass oc ON oc.oid = i.indclass[0]
+                 JOIN pg_catalog.pg_namespace ns ON ns.oid = oc.opcnamespace
+                 JOIN pg_catalog.pg_opfamily family ON family.oid = oc.opcfamily
+                 JOIN pg_catalog.pg_namespace fns ON fns.oid = family.opfnamespace
+                 JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod
+                 LEFT JOIN pg_catalog.pg_collation c ON c.oid = i.indcollation[0]
+                 LEFT JOIN pg_catalog.pg_namespace cns ON cns.oid = c.collnamespace
+                 WHERE i.indrelid = $1 AND i.indisprimary AND am.amname = 'btree'",
+                Some(1),
+                &[rel.oid.into()],
+            )
+            .unwrap();
+        rows.into_iter().next().map(|row| {
+            (
+                row.get::<pg_sys::Oid>(1).unwrap().unwrap(),
+                row.get::<bool>(2).unwrap().unwrap(),
+                row.get::<String>(3).unwrap(),
+            )
+        })
+    }) else {
+        error!("postvec: compare() native labels require a btree primary key");
+    };
+    let mut op = primary_label_equality(opclass, doc_type, label_type);
+    if op == pg_sys::Oid::INVALID && builtin {
+        op = builtin_label_equality(doc_type, label_type);
+    }
+    if op == pg_sys::Oid::INVALID {
+        error!(
+            "postvec: compare() labels pk_value has no compatible equality with the primary key"
+        );
+    }
+    let operator = Spi::get_one_with_args::<String>(
+        "SELECT pg_catalog.format('OPERATOR(%I.%s)', n.nspname, o.oprname)
+         FROM pg_catalog.pg_operator o
+         JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+         WHERE o.oid = $1",
+        &[op.into()],
+    )
+    .unwrap()
+    .unwrap();
+    let (mut lhs, mut rhs) = (pg_sys::Oid::INVALID, pg_sys::Oid::INVALID);
+    unsafe { pg_sys::op_input_types(op, &mut lhs, &mut rhs) };
+    let doc_key = format!("d.{}", quote_ident(pk));
+    let doc_operand = label_operand(&doc_key, doc_type, lhs);
+    let mut label_operand = label_operand("l.pk_value", label_type, rhs);
+    if let Some(collation) = collation {
+        label_operand.push_str(&format!(" COLLATE {collation}"));
+    }
+    Some(NativeLabelJoin {
+        rank_key: format!("{doc_key}::text"),
+        predicate: format!("{doc_operand} {operator} {label_operand}"),
+        label_operand,
+    })
+}
+
+fn comparison_labels_sql(
+    labels: &pgrx::PgRelation,
+    rel: &RelInfo,
+    entry: &RegistryEntry,
+) -> String {
+    let schema = quote_ident(labels.namespace());
+    let table = quote_ident(labels.name());
+    let grade = if unsafe { pg_sys::get_attnum(labels.oid(), c"grade".as_ptr()) } > 0 {
+        "CASE WHEN l.grade::numeric BETWEEN 0 AND 2147483647
+                    AND l.grade::numeric = trunc(l.grade::numeric)
+              THEN l.grade::integer END"
+    } else {
+        "1::integer"
+    };
+    // Keep the document's own spelling for ranking lookups, and keep
+    // unmatched labels separately for recall and ideal DCG.
+    let (key, duplicate, join) = match native_label_join(labels, rel, entry) {
+        Some(native) => (
+            native.rank_key,
+            format!(
+                "count(*) OVER (PARTITION BY l.query_index, {}) > 1",
+                native.label_operand
+            ),
+            format!(
+                "LEFT JOIN {} d ON {}",
+                entry.qualified_table(),
+                native.predicate
+            ),
+        ),
+        None => ("l.pk_value::text".into(), "false".into(), String::new()),
+    };
+    format!(
+        "SELECT CASE WHEN l.query_index::numeric = trunc(l.query_index::numeric)
+                     THEN l.query_index::integer END AS query_index,
+                {key} AS rank_key, {grade} AS grade,
+                l.pk_value IS NOT DISTINCT FROM NULL AS null_key, {duplicate} AS duplicate_key
+         FROM {schema}.{table} l {join}
+         WHERE l.query_index >= 1 AND l.query_index < ($1 + 1)"
+    )
+}
+
+fn comparison_labels(
+    labels: Option<pgrx::PgRelation>,
+    query_count: i32,
+    rel: &RelInfo,
+    entry: &RegistryEntry,
+) -> Vec<LabelGrades> {
+    let mut grades = vec![LabelGrades::default(); query_count as usize];
+    let Some(labels) = labels else {
+        return grades;
+    };
+    let sql = comparison_labels_sql(&labels, rel, entry);
+    Spi::connect(|client| {
+        for row in client.select(&sql, None, &[query_count.into()]).unwrap() {
+            let query_index = row
+                .get_by_name::<i32, _>("query_index")
+                .unwrap()
+                .unwrap_or_else(|| {
+                    error!("postvec: compare() labels require a whole-number query_index")
+                });
+            if row.get_by_name::<bool, _>("null_key").unwrap().unwrap() {
+                error!("postvec: compare() labels require non-NULL pk_value");
+            }
+            let grade = row
+                .get_by_name::<i32, _>("grade")
+                .unwrap()
+                .unwrap_or_else(|| {
+                    error!("postvec: compare() labels require a nonnegative integer grade between 0 and 2147483647")
+                });
+            if row
+                .get_by_name::<bool, _>("duplicate_key")
+                .unwrap()
+                .unwrap()
+            {
+                error!("postvec: compare() labels require unique (query_index, pk_value)");
+            }
+            let labels = &mut grades[query_index as usize - 1];
+            match row.get_by_name::<String, _>("rank_key").unwrap() {
+                Some(pk) => {
+                    if labels.ranked_keys.insert(pk, grade).is_some() {
+                        error!("postvec: compare() labels require unique (query_index, pk_value)");
+                    }
+                }
+                None => labels.missing_keys.push(grade),
+            }
+        }
+    });
+    grades
+}
+
+fn rank_agreement(a: &[String], b: &[String]) -> (usize, f64) {
+    let mut a_seen = HashSet::new();
+    let mut b_seen = HashSet::new();
+    let mut shared = 0;
+    let mut weighted = 0.0;
+    let mut weight_sum = 0.0;
+    let mut weight = 1.0;
+    for i in 0..a.len().max(b.len()) {
+        if let Some(key) = a.get(i) {
+            a_seen.insert(key);
+            shared += usize::from(b_seen.contains(key));
+        }
+        if let Some(key) = b.get(i) {
+            b_seen.insert(key);
+            shared += usize::from(a_seen.contains(key));
+        }
+        weighted += weight * shared as f64 / (i + 1) as f64;
+        weight_sum += weight;
+        weight *= 0.9;
+    }
+    (
+        shared,
+        if weight_sum > 0.0 {
+            weighted / weight_sum
+        } else {
+            0.0
+        },
+    )
+}
+
+fn dcg(grades: impl Iterator<Item = i32>) -> f64 {
+    grades
+        .enumerate()
+        .map(|(i, grade)| f64::from(grade) / ((i + 2) as f64).log2())
+        .sum()
+}
+
+fn relevance_scores(
+    a: &[String],
+    b: &[String],
+    grades: &LabelGrades,
+    limit_n: usize,
+) -> [(Option<f64>, Option<f64>); 2] {
+    let mut ideal: Vec<i32> = grades
+        .ranked_keys
+        .values()
+        .chain(&grades.missing_keys)
+        .copied()
+        .filter(|grade| *grade > 0)
+        .collect();
+    if ideal.is_empty() {
+        return [(None, None); 2];
+    }
+    ideal.sort_unstable_by(|a, b| b.cmp(a));
+    let idcg = dcg(ideal.iter().take(limit_n).copied());
+    [a, b].map(|keys| {
+        let gains = keys
+            .iter()
+            .map(|key| grades.ranked_keys.get(key).copied().unwrap_or(0));
+        let hits = gains.clone().filter(|grade| *grade > 0).count();
+        (
+            Some(hits as f64 / ideal.len() as f64),
+            Some(dcg(gains) / idcg),
+        )
+    })
+}
 
 fn compare_ranked(
     queries: Vec<String>,
@@ -1093,6 +1454,7 @@ fn compare_ranked(
     [a_vectors, b_vectors]: [Vec<Vec<f32>>; 2],
     limit_n: i32,
     rendered: &RenderedFilter,
+    labels: Vec<LabelGrades>,
 ) -> Vec<ComparisonRow> {
     let rank = |entry: &RegistryEntry, vector: &[f32]| {
         let sql =
@@ -1117,14 +1479,20 @@ fn compare_ranked(
         .map(|(index, ((query, av), bv))| {
             let a_keys = rank(a, &av);
             let b_keys = rank(b, &bv);
-            let a_set: std::collections::HashSet<_> = a_keys.iter().collect();
-            let shared = b_keys.iter().filter(|key| a_set.contains(key)).count();
+            let (shared, rbo_at_k) = rank_agreement(&a_keys, &b_keys);
+            let [(recall_a, ndcg_a), (recall_b, ndcg_b)] =
+                relevance_scores(&a_keys, &b_keys, &labels[index], limit_n as usize);
             (
                 index as i32 + 1,
                 query,
                 shared as f64 / f64::from(limit_n),
                 a_keys,
                 b_keys,
+                rbo_at_k,
+                recall_a,
+                recall_b,
+                ndcg_a,
+                ndcg_b,
             )
         })
         .collect()
@@ -1147,9 +1515,9 @@ ALTER FUNCTION postvec.search_model(text, text, text, text, integer, real, integ
     SET hnsw.iterative_scan = 'relaxed_order';
 ALTER FUNCTION postvec.search_with_vector_model(text, text, text, real[], text, integer, real, integer, integer, jsonb)
     SET hnsw.iterative_scan = 'relaxed_order';
-ALTER FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb)
+ALTER FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb, regclass)
     SET hnsw.iterative_scan = 'relaxed_order';
-REVOKE EXECUTE ON FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb, regclass) FROM PUBLIC;
 "#,
     name = "postvec_search_iterative_scan",
     requires = [
@@ -1203,7 +1571,7 @@ fn degrade_or_error(reason: &str) -> Option<Vec<f32>> {
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
-    use super::{compare_ranked, render_filter, search_relation, SEARCH_ALIAS};
+    use super::{compare_ranked, render_filter, search_relation, LabelGrades, SEARCH_ALIAS};
     use crate::registry::RegistryEntryDb as _;
     use crate::registry::{serialize_vector, RegistryEntry};
     use pgrx::prelude::*;
@@ -2350,10 +2718,22 @@ mod tests {
             [vec![vec![1.0, 0.0, 0.0]], vec![vec![1.0, 0.0, 0.0]]],
             1,
             &no_filter,
+            vec![LabelGrades::default()],
         );
         assert_eq!(
             compare,
-            vec![(1, "q".into(), 0.0, vec!["1".into()], vec!["2".into()])]
+            vec![(
+                1,
+                "q".into(),
+                0.0,
+                vec!["1".into()],
+                vec!["2".into()],
+                0.0,
+                None,
+                None,
+                None,
+                None,
+            )]
         );
         Spi::run("SELECT postvec.promote('docs','body','equal-width')").unwrap();
         assert_eq!(first(), "2");
@@ -2482,8 +2862,242 @@ mod tests {
         };
         assert_eq!(result, 1);
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM postvec.compare('docs','body',ARRAY['first','second'],'m2',limit_n=>1,filter=>'{\"id\":{\"lte\":2}}'::jsonb)
-            WHERE pks_a=ARRAY['1'] AND pks_b=ARRAY['2'] AND overlap_at_k=0").unwrap(), Some(2));
+            WHERE pks_a=ARRAY['1'] AND pks_b=ARRAY['2'] AND overlap_at_k=0 AND rbo_at_k=0
+              AND recall_at_k_a IS NULL AND ndcg_at_k_b IS NULL").unwrap(), Some(2));
+        Spi::run("CREATE TEMP TABLE \"Compare labels\"(query_index integer, pk_value text, grade integer);
+                  INSERT INTO \"Compare labels\" VALUES (1,'1',1),(1,'2',3),(1,'3',0),(2,'1',0)").unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM postvec.compare('docs','body',ARRAY['first','second'],'m2',
+            limit_n=>1, labels=>'\"Compare labels\"')
+            WHERE (query_index=1 AND recall_at_k_a=0.5 AND recall_at_k_b=0.5
+                   AND ndcg_at_k_a=1.0/3 AND ndcg_at_k_b=1)
+               OR (query_index=2 AND recall_at_k_a IS NULL AND recall_at_k_b IS NULL
+                   AND ndcg_at_k_a IS NULL AND ndcg_at_k_b IS NULL)"
+            )
+            .unwrap(),
+            Some(2)
+        );
+        Spi::run(
+            "ALTER TABLE \"Compare labels\"
+                ALTER COLUMN query_index TYPE bigint,
+                ALTER COLUMN pk_value TYPE bigint USING pk_value::bigint,
+                ALTER COLUMN grade TYPE numeric",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM postvec.compare('docs','body',ARRAY['first','second'],'m2',
+            limit_n=>1, labels=>'\"Compare labels\"')
+            WHERE query_index=1 AND recall_at_k_a=0.5 AND recall_at_k_b=0.5
+              AND ndcg_at_k_a=1.0/3 AND ndcg_at_k_b=1"
+            )
+            .unwrap(),
+            Some(1)
+        );
+        Spi::run(
+            "ALTER TABLE \"Compare labels\" DROP COLUMN grade;
+                  DELETE FROM \"Compare labels\";
+                  INSERT INTO \"Compare labels\" VALUES (1,'1')",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM postvec.compare('docs','body',ARRAY['first','second'],'m2',
+            limit_n=>1, labels=>'\"Compare labels\"')
+            WHERE query_index=1 AND recall_at_k_a=1 AND recall_at_k_b=0
+              AND ndcg_at_k_a=1 AND ndcg_at_k_b=0"
+            )
+            .unwrap(),
+            Some(1)
+        );
+        Spi::run(
+            "ALTER TABLE \"Compare labels\" ALTER COLUMN pk_value TYPE numeric
+                 USING pk_value * 1.00",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM postvec.compare('docs','body',ARRAY['first','second'],'m2',
+            limit_n=>1, labels=>'\"Compare labels\"')
+            WHERE query_index=1 AND recall_at_k_a=1 AND recall_at_k_b=0
+              AND ndcg_at_k_a=1 AND ndcg_at_k_b=0"
+            )
+            .unwrap(),
+            Some(1)
+        );
+        Spi::run(
+            "CREATE TABLE ledger (id numeric PRIMARY KEY, body text);
+             SELECT postvec.enable('ledger','body','m',backfill=>false);
+             SELECT postvec.add_model('ledger','body','m2','second_vec',fill=>'embed');
+             INSERT INTO ledger (id, body, body_semantic, second_vec) VALUES
+                 (1.00, 'first document', '[1,0,0]', '[0,1,0,0]'),
+                 (2.00, 'second document', '[0,1,0]', '[1,0,0,0]'),
+                 (3.00, 'excluded document', '[0,1,0]', '[0,1,0,0]');
+             CREATE TEMP TABLE ledger_labels (
+                 query_index integer, pk_value numeric, grade integer,
+                 PRIMARY KEY (query_index, pk_value)
+             );
+             INSERT INTO ledger_labels VALUES (1,1,3),(1,2.00,1),(1,3,2),(1,4,2)",
+        )
+        .unwrap();
+        let ledger_compare =
+            "SELECT * FROM postvec.compare('ledger','body',ARRAY['first','second'],
+                      'm2',limit_n=>1,filter=>'{\"id\":{\"lte\":2}}',labels=>'ledger_labels')";
+        assert_eq!(
+            Spi::get_one::<i64>(&format!(
+                "SELECT count(*) FROM ({ledger_compare}) AS scored
+                 WHERE query_index=1 AND pks_a=ARRAY['1.00'] AND pks_b=ARRAY['2.00']
+                   AND recall_at_k_a=0.25 AND recall_at_k_b=0.25
+                   AND ndcg_at_k_a=1 AND ndcg_at_k_b=1.0/3"
+            ))
+            .unwrap(),
+            Some(1)
+        );
+        for key_type in ["integer", "bigint"] {
+            Spi::run(&format!(
+                "ALTER TABLE ledger_labels ALTER COLUMN pk_value TYPE {key_type}"
+            ))
+            .unwrap();
+            assert_eq!(
+                Spi::get_one::<i64>(&format!(
+                    "SELECT count(*) FROM ({ledger_compare}) AS scored
+                     WHERE query_index=1 AND recall_at_k_a=0.25 AND recall_at_k_b=0.25
+                       AND ndcg_at_k_a=1 AND ndcg_at_k_b=1.0/3"
+                ))
+                .unwrap(),
+                Some(1)
+            );
+        }
+        Spi::run(
+            "ALTER TABLE ledger_labels ALTER COLUMN pk_value TYPE text
+                 USING CASE WHEN pk_value=2 THEN '2.00' ELSE pk_value::text END",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(&format!(
+                "SELECT count(*) FROM ({ledger_compare}) AS scored
+                 WHERE query_index=1 AND recall_at_k_a=0 AND recall_at_k_b=0.25
+                   AND ndcg_at_k_a=0 AND ndcg_at_k_b=1.0/3"
+            ))
+            .unwrap(),
+            Some(1)
+        );
+        Spi::run(
+            "CREATE SCHEMA \"Key extensions\";
+             CREATE EXTENSION citext WITH SCHEMA \"Key extensions\";
+             SET LOCAL search_path = pg_catalog, public, \"Key extensions\";
+             CREATE TABLE public.catalog (id \"Key extensions\".citext COLLATE \"C\" PRIMARY KEY, body text);
+             SELECT postvec.enable('public.catalog','body','m',backfill=>false);
+             SELECT postvec.add_model('public.catalog','body','m2','second_vec',fill=>'embed');
+             INSERT INTO public.catalog (id, body, body_semantic, second_vec) VALUES
+                 ('Item-A','first document','[1,0,0]','[0,1,0,0]'),
+                 ('Item-B','second document','[0,1,0]','[1,0,0,0]');
+             CREATE TABLE public.catalog_labels (
+                 query_index integer, pk_value \"Key extensions\".citext COLLATE \"POSIX\"
+                   REFERENCES public.catalog(id), grade integer
+             );
+             INSERT INTO public.catalog_labels VALUES (1,'item-a',3),(1,'Item-B',1)",
+        )
+        .unwrap();
+        for search_path in [
+            "pg_catalog, public",
+            "pg_catalog, public, \"Key extensions\"",
+        ] {
+            Spi::run(&format!("SET LOCAL search_path = {search_path}")).unwrap();
+            assert_eq!(
+                Spi::get_one::<i64>(
+                    "SELECT count(*) FROM postvec.compare('public.catalog','body',
+                       ARRAY['first','second'],'m2',limit_n=>1,labels=>'public.catalog_labels')
+                     WHERE query_index=1 AND pks_a=ARRAY['Item-A'] AND pks_b=ARRAY['Item-B']
+                       AND recall_at_k_a=0.5 AND recall_at_k_b=0.5
+                       AND ndcg_at_k_a=1 AND ndcg_at_k_b=1.0/3"
+                )
+                .unwrap(),
+                Some(1)
+            );
+        }
         server.abort();
+    }
+
+    #[test]
+    fn comparison_ranks_and_grades() {
+        use super::{rank_agreement, relevance_scores};
+        let a = ["a".to_string(), "b".to_string()];
+        let b = ["b".to_string(), "a".to_string()];
+        let (shared, rbo) = rank_agreement(&a, &b);
+        assert_eq!(shared, 2);
+        assert!((rbo - 0.9 / 1.9).abs() < 1e-12);
+        assert_eq!(rank_agreement(&a, &a), (2, 1.0));
+        assert_eq!(rank_agreement(&[], &[]), (0, 0.0));
+        assert!((rank_agreement(&a[..1], &a).1 - 1.45 / 1.9).abs() < 1e-12);
+        let grades = LabelGrades {
+            ranked_keys: super::HashMap::from([("a".to_string(), 3), ("b".to_string(), 1)]),
+            ..LabelGrades::default()
+        };
+        let [ideal, reversed] = relevance_scores(&a, &b, &grades, 2);
+        assert_eq!(ideal, (Some(1.0), Some(1.0)));
+        assert_eq!(reversed.0, Some(1.0));
+        let discount = 3.0_f64.log2();
+        assert!(
+            (reversed.1.unwrap() - (1.0 + 3.0 / discount) / (3.0 + 1.0 / discount)).abs() < 1e-12
+        );
+        assert_eq!(
+            relevance_scores(&[], &a[..1], &grades, 2)[0],
+            (Some(0.0), Some(0.0))
+        );
+    }
+
+    #[pg_test(error = "postvec: compare() labels require unique (query_index, pk_value)")]
+    fn compare_rejects_duplicate_labels() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "CREATE TEMP TABLE qrels(query_index integer, pk_value text);
+                  INSERT INTO qrels VALUES (1,'a'),(1,'a');
+                  SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed');
+                  SELECT * FROM postvec.compare('docs','body',ARRAY['first'],'m2',labels=>'qrels')",
+        )
+        .unwrap();
+    }
+
+    #[pg_test(error = "postvec: compare() labels require unique (query_index, pk_value)")]
+    fn compare_rejects_equivalent_native_labels_for_missing_document() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "CREATE TABLE ledger (id numeric PRIMARY KEY, body text);
+             SELECT postvec.enable('ledger','body','m',backfill=>false);
+             SELECT postvec.add_model('ledger','body','m2','second_vec',fill=>'embed');
+             CREATE TEMP TABLE qrels (query_index integer, pk_value numeric);
+             INSERT INTO qrels VALUES (1,9),(1,9.00);
+             SELECT * FROM postvec.compare('ledger','body',ARRAY['first'],'m2',labels=>'qrels')",
+        )
+        .unwrap();
+    }
+
+    #[pg_test(error = "postvec: compare() labels require a whole-number query_index")]
+    fn compare_rejects_fractional_label_ordinal() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "CREATE TEMP TABLE qrels (query_index numeric, pk_value text);
+             INSERT INTO qrels VALUES (1.5,'1');
+             SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed');
+             SELECT * FROM postvec.compare('docs','body',ARRAY['first'],'m2',labels=>'qrels')",
+        )
+        .unwrap();
+    }
+
+    #[pg_test(
+        error = "postvec: compare() labels require a nonnegative integer grade between 0 and 2147483647"
+    )]
+    fn compare_rejects_fractional_label_grades() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run(
+            "CREATE TEMP TABLE qrels(query_index bigint, pk_value bigint, grade numeric);
+                  INSERT INTO qrels VALUES (1, 1, 1.5);
+                  SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed');
+                  SELECT * FROM postvec.compare('docs','body',ARRAY['first'],'m2',labels=>'qrels')",
+        )
+        .unwrap();
     }
 
     #[pg_test(

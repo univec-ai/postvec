@@ -520,7 +520,7 @@ mod tests {
             "postvec.embed(text, text)",
             "postvec.embed(text[], text)",
             "postvec.convert(real[], text, text)",
-            "postvec.compare(text,text,text[],text,text,integer,jsonb)",
+            "postvec.compare(text,text,text[],text,text,integer,jsonb,regclass)",
         ] {
             let ok = Spi::get_one_with_args::<bool>(
                 "SELECT has_function_privilege('pv_plain_role', $1, 'EXECUTE')",

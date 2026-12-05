@@ -40,7 +40,8 @@ SELECT postvec.migrate('public.docs', 'body', 'baai-bge-m3');
 Old rows convert through an embedding-space translator. New writes use the new model. The columns swap at `migration_finalize()`.
 
 To test a challenger first, use `postvec.add_model()` to start a second vector column,
-`postvec.compare()` to compare a query set and `postvec.promote()` to change the default.
+`postvec.compare()` to measure ranked agreement and labelled recall and nDCG
+on a query set, and `postvec.promote()` to change the default.
 Search either entry with `postvec.search_model()`. [A/B testing guide](https://postvec.dev/docs/guides/ab-testing).
 
 ## Install

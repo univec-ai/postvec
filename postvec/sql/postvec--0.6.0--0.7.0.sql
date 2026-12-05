@@ -39,13 +39,19 @@ CREATE FUNCTION postvec."compare"(
     "model_b" TEXT,
     "model_a" TEXT DEFAULT NULL,
     "limit_n" INT DEFAULT 10,
-    "filter" jsonb DEFAULT NULL
+    "filter" jsonb DEFAULT NULL,
+    "labels" regclass DEFAULT NULL
 ) RETURNS TABLE (
     "query_index" INT,
     "query" TEXT,
     "overlap_at_k" double precision,
     "pks_a" TEXT[],
-    "pks_b" TEXT[]
+    "pks_b" TEXT[],
+    "rbo_at_k" double precision,
+    "recall_at_k_a" double precision,
+    "recall_at_k_b" double precision,
+    "ndcg_at_k_a" double precision,
+    "ndcg_at_k_b" double precision
 )
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'compare_wrapper';
@@ -136,9 +142,9 @@ ALTER FUNCTION postvec.search_model(text, text, text, text, integer, real, integ
     SET hnsw.iterative_scan = 'relaxed_order';
 ALTER FUNCTION postvec.search_with_vector_model(text, text, text, real[], text, integer, real, integer, integer, jsonb)
     SET hnsw.iterative_scan = 'relaxed_order';
-ALTER FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb)
+ALTER FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb, regclass)
     SET hnsw.iterative_scan = 'relaxed_order';
-REVOKE EXECUTE ON FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION postvec.compare(text, text, text[], text, text, integer, jsonb, regclass) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION postvec.refresh_lexical_stats(relation regclass, column_name text)
 RETURNS void

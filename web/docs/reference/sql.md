@@ -12,7 +12,8 @@ Every call is `postvec.<name>(...)`; usage examples live in the
 `relation` and `fts_config` are `text`. The extension resolves them with
 `to_regclass` / `::regconfig`, so `'schema.table'` works. `retry_dead()` and
 `refresh_lexical_stats()` declare `relation` as `regclass`, so the invoking
-role's `search_path` resolves the name before the function body runs.
+role's `search_path` resolves the name before the function body runs. The same
+rule applies to the optional `labels` relation in `compare()`.
 
 ## Functions
 
@@ -22,7 +23,7 @@ role's `search_path` resolves the name before the function body runs.
 | `adopt(relation, column_name, vector_column, model, sync DEFAULT true, backfill DEFAULT 'missing', backfill_mode DEFAULT 'queue', distance DEFAULT 'cosine', trigger_mode DEFAULT 'statement', fts_config DEFAULT 'pg_catalog.english', create_fts_index DEFAULT false, format DEFAULT NULL, index_mode DEFAULT 'manual', if_not_exists DEFAULT false)` | `bigint` registry id |
 | `add_model(relation, column_name, model, vector_column, fill DEFAULT 'convert', index_mode DEFAULT 'manual')` | `bigint` challenger registry ID |
 | `promote(relation, column_name, model)` | `void`; sets the default model used by search() and search_with_vector() |
-| `compare(relation, column_name, queries text[], model_b, model_a DEFAULT NULL, limit_n DEFAULT 10, filter DEFAULT NULL)` | Query ordinal and text, overlap@k and both ordered key lists |
+| `compare(relation, column_name, queries text[], model_b, model_a DEFAULT NULL, limit_n DEFAULT 10, filter DEFAULT NULL, labels regclass DEFAULT NULL)` | Query ordinal and text, overlap@k, ordered key lists, rank-biased overlap and per-model recall@k and linear-gain nDCG@k with labels |
 | `set_format(relation, column_name, format)` | `void` |
 | `disable(relation, column_name, drop_column DEFAULT false, drop_destination DEFAULT false)` | `void` |
 | `uninstall(drop_columns DEFAULT false, drop_destinations DEFAULT false)` | `bigint` entries torn down; superuser |
