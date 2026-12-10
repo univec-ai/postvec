@@ -324,6 +324,9 @@ pub struct RegistryEntryFacts {
     pub source_column_exists: bool,
     pub vector_column_exists: bool,
     pub trigger_count: i64,
+    /// How many generated triggers the entry's mode needs (0 when unknown).
+    #[serde(default)]
+    pub expected_triggers: i64,
     /// `schema.table` of a recursive entry's managed chunk destination;
     /// `None` for a column-mode entry.
     #[serde(default)]

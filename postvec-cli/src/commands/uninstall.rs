@@ -1215,7 +1215,7 @@ fn summarize(facts: &[DatabaseFacts], drop_columns: bool, drop_destinations: boo
                     entry.vector_column,
                     entry.state,
                     if drop_columns {
-                        " — WILL BE DROPPED (unless adopted)"
+                        " — WILL BE DROPPED (unless adopted, or retained without postvec's ownership comment)"
                     } else {
                         " — kept"
                     }
@@ -1365,6 +1365,7 @@ postvec.http_endpoints = 'https://192.0.2.2:22222'
                 source_column_exists: true,
                 vector_column_exists: true,
                 trigger_count: 3,
+                expected_triggers: 3,
                 destination: None,
             }];
             facts.migrations = vec![crate::facts::MigrationFacts {

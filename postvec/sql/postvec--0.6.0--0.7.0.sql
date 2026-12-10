@@ -171,3 +171,12 @@ BEGIN
         RAISE EXCEPTION 'postvec: %.% is not enabled', relation, column_name;
     END IF;
 END $$;
+
+-- Releases up to 0.6.0 read cursor-fill chunks in the key's text order, so an
+-- unfinished column-mode fill on an integer, numeric or date key may have
+-- passed rows it never queued. Restart its walk: rows that already have a
+-- vector are filtered, so only the fill the operator asked for runs. Finished
+-- fills and chunked entries are left to the documented manual repair.
+UPDATE postvec.registry
+   SET backfill_watermark = NULL
+ WHERE backfill_mode = 'cursor' AND chunking = 'none' AND backfill_watermark IS NOT NULL;

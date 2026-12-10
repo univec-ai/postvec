@@ -454,6 +454,7 @@ impl Direct {
                     source_column_exists: row.try_get("source_column_exists")?,
                     vector_column_exists: row.try_get("vector_column_exists")?,
                     trigger_count: row.try_get("trigger_count")?,
+                    expected_triggers: row.try_get("expected_triggers")?,
                     destination: row.try_get("destination")?,
                 })
             })

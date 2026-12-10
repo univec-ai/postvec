@@ -166,6 +166,11 @@ impl RegistryEntry {
         }
     }
     pub fn pk_watermark_clause(&self, alias: &str, watermark: &str) -> String {
+        self.pk_watermark_clause_op(alias, watermark, ">")
+    }
+    /// The watermark with an explicit `>` operator for a single-column key,
+    /// so a caller can name the key type's own ordering operator.
+    pub fn pk_watermark_clause_op(&self, alias: &str, watermark: &str, gt: &str) -> String {
         if self.is_composite_pk() {
             format!(
                 " AND {} > {} COLLATE \"C\"",
@@ -174,7 +179,7 @@ impl RegistryEntry {
             )
         } else {
             format!(
-                " AND {} > {}::{}",
+                " AND {} {gt} {}::{}",
                 self.pk_order_expr(alias),
                 quote_literal(watermark),
                 self.pk_types[0]

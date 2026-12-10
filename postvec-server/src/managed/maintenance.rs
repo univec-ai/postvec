@@ -113,7 +113,7 @@ async fn local(conn: &mut PgConnection, id: i64, db: &ManagedDb) -> Result<bool>
             let watermark = e
                 .backfill_watermark
                 .as_ref()
-                .map(|w| e.pk_watermark_clause("", w))
+                .map(|w| e.pk_watermark_clause("t", w))
                 .unwrap_or_default();
             let all: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM postvec.settings WHERE key='backfill_all:'||$1::text)",
@@ -124,9 +124,10 @@ async fn local(conn: &mut PgConnection, id: i64, db: &ManagedDb) -> Result<bool>
             let vector_pred = if e.is_recursive() || all {
                 String::new()
             } else {
-                format!(" AND {} IS NULL", qi(&e.vector_column))
+                format!(" AND t.{} IS NULL", qi(&e.vector_column))
             };
-            let pks:Vec<String>=sqlx::query_scalar(&format!("SELECT {} FROM {} WHERE {} IS NOT NULL{vector_pred}{watermark} ORDER BY {} LIMIT $1",e.pk_text_expr(""),e.qualified_table(),qi(&e.source_column),e.pk_order_expr(""))) .bind(db.batch_size).fetch_all(&mut *tx).await?;
+            // Qualified keys: a bare ORDER BY would bind to the text output column.
+            let pks:Vec<String>=sqlx::query_scalar(&format!("SELECT {} FROM {} t WHERE t.{} IS NOT NULL{vector_pred}{watermark} ORDER BY {} LIMIT $1",e.pk_text_expr("t"),e.qualified_table(),qi(&e.source_column),e.pk_order_expr("t"))) .bind(db.batch_size).fetch_all(&mut *tx).await?;
             sqlx::query("INSERT INTO postvec.jobs(registry_id,pk_value,op) SELECT $1,unnest($2::text[]),$3 ON CONFLICT(registry_id,op,pk_value,chunk_id) WHERE claimed_at IS NULL DO NOTHING") .bind(id).bind(&pks).bind(if e.is_recursive(){"refresh"}else{"embed"}).execute(&mut *tx).await?;
             sqlx::query(
                 "UPDATE postvec.registry SET backfill_watermark=$2,backfill_mode=$3 WHERE id=$1",

@@ -693,9 +693,17 @@ fn models_freshness(input: &DatabaseInput<'_>, scope: &str) -> Option<CheckResul
 }
 
 fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<CheckResult> {
+    // Retired (disabled) rows are history, not dependencies: a dropped
+    // vector column is the expected end of a discarded model.
+    let live: Vec<&crate::facts::RegistryEntryFacts> = input
+        .facts
+        .registry
+        .iter()
+        .filter(|entry| entry.state != "disabled")
+        .collect();
     // An empty registry is healthy: the extension can be installed long before
     // postvec.enable() is called.
-    if input.facts.registry.is_empty() {
+    if live.is_empty() {
         return Some(CheckResult::pass(
             "registry.dependencies",
             scope,
@@ -703,7 +711,7 @@ fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<Check
         ));
     }
     let mut broken = Vec::new();
-    for entry in &input.facts.registry {
+    for entry in &live {
         let mut problems: Vec<String> = Vec::new();
         if !entry.relation_exists {
             problems.push("the table is gone".to_string());
@@ -714,8 +722,8 @@ fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<Check
             if !entry.vector_column_exists {
                 problems.push(format!("vector column {} is gone", entry.vector_column));
             }
-            if entry.trigger_count == 0 && entry.state == "active" {
-                problems.push("its enqueue triggers are missing".to_string());
+            if entry.state == "active" && entry.trigger_count < entry.expected_triggers.max(1) {
+                problems.push("its sync triggers are missing or disabled".to_string());
             }
         }
         if !problems.is_empty() {
@@ -736,19 +744,17 @@ fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<Check
             scope,
             format!(
                 "{} enabled column(s), all with their table, columns and triggers intact",
-                input.facts.registry.len()
+                live.len()
             ),
         )
-        .with_evidence(
-            json!({"entries": input.facts.registry.iter().map(|entry| json!({
+        .with_evidence(json!({"entries": live.iter().map(|entry| json!({
             "registry_id": entry.registry_id,
             "relation": entry.relation,
             "source_column": entry.source_column,
             "vector_column": entry.vector_column,
             "model": entry.model,
             "is_primary": entry.is_primary,
-        })).collect::<Vec<_>>()}),
-        )
+        })).collect::<Vec<_>>()}))
     } else {
         CheckResult::fail(
             "registry.dependencies",
@@ -760,8 +766,10 @@ fn registry_dependencies(input: &DatabaseInput<'_>, scope: &str) -> Option<Check
         )
         .with_evidence(json!({"entries": broken}))
         .with_fix(
-            "run SELECT postvec.disable(<relation>, <column>) for entries whose objects were \
-             dropped outside postvec",
+            "re-enable disabled postvec_* triggers with ALTER TABLE ... ENABLE TRIGGER; for \
+             entries whose objects were dropped outside postvec run SELECT \
+             postvec.disable(<relation>, <column>), or postvec.disable_model(<relation>, \
+             <column>, <model>) with the model named above on a column with several models",
         )
     })
 }
@@ -813,8 +821,9 @@ fn registry_indexes(input: &DatabaseInput<'_>, scope: &str) -> Option<CheckResul
         .with_evidence(evidence)
         .with_fix(
             "fix the recorded cause, then SELECT postvec.create_vector_index(<relation>, \
-             <column>) — its readiness check clears the parked error; an equivalent index \
-             you build yourself (postvec never claims it) satisfies it too",
+             <column>), or create_vector_index_model(<relation>, <column>, <model>) on a column \
+             with several models — its readiness check clears the parked error; an equivalent \
+             index you build yourself (postvec never claims it) satisfies it too",
         )
     } else if !wrong_opclass.is_empty() {
         CheckResult::warn(
@@ -829,8 +838,9 @@ fn registry_indexes(input: &DatabaseInput<'_>, scope: &str) -> Option<CheckResul
         )
         .with_evidence(evidence)
         .with_fix(
-            "SELECT postvec.create_vector_index(<relation>, <column>), or build an index \
-             with the expected operator class yourself",
+            "SELECT postvec.create_vector_index(<relation>, <column>) (or \
+             create_vector_index_model(<relation>, <column>, <model>) on a column with several \
+             models), or build an index with the expected operator class yourself",
         )
     } else if !manual_unindexed.is_empty() {
         CheckResult::warn(
@@ -843,8 +853,10 @@ fn registry_indexes(input: &DatabaseInput<'_>, scope: &str) -> Option<CheckResul
         )
         .with_evidence(evidence)
         .with_fix(
-            "SELECT postvec.create_vector_index(<relation>, <column>) once the backfill has \
-             drained (index-after-load is faster), or declare index_mode => 'auto'",
+            "SELECT postvec.create_vector_index(<relation>, <column>) (or \
+             create_vector_index_model(<relation>, <column>, <model>) on a column with several \
+             models) once the backfill has drained (index-after-load is faster), or declare \
+             index_mode => 'auto'",
         )
     } else if !auto_pending.is_empty() {
         CheckResult::pass(
@@ -1051,7 +1063,8 @@ mod tests {
             relation_exists: true,
             source_column_exists: true,
             vector_column_exists: true,
-            trigger_count: 3,
+            trigger_count: 4,
+            expected_triggers: 4,
             destination: None,
         }
     }
@@ -1519,6 +1532,42 @@ mod tests {
         );
         assert!(evidence.contains("body_semantic"));
         assert!(evidence.contains("triggers"));
+    }
+
+    #[test]
+    fn a_retired_model_with_its_column_dropped_is_not_a_broken_dependency() {
+        let mut facts = healthy();
+        let mut retired = entry(false, false);
+        retired.registry_id = 2;
+        retired.model = "old-model".into();
+        retired.vector_column_exists = false;
+        retired.trigger_count = 0;
+        facts.registry = vec![entry(true, true), retired];
+        let checks = run(&facts, Some(true));
+        assert_eq!(
+            status(&checks, "registry.dependencies"),
+            Some(CheckStatus::Pass)
+        );
+    }
+
+    #[test]
+    fn a_disabled_sync_trigger_fails_the_dependency_check() {
+        let mut facts = healthy();
+        let mut entry = entry(true, true);
+        entry.trigger_count = 3;
+        facts.registry = vec![entry];
+        let checks = run(&facts, Some(true));
+        let dependencies = checks
+            .iter()
+            .find(|c| c.id == "registry.dependencies")
+            .unwrap();
+        assert_eq!(dependencies.status, CheckStatus::Fail);
+        assert!(format!("{:?}", dependencies.evidence).contains("missing or disabled"));
+        assert!(dependencies
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("disable_model"));
     }
 
     #[test]

@@ -1038,7 +1038,8 @@ fn compare(
         error!("postvec: compare() requires 1 to 128 queries and limit_n between 1 and 100");
     }
     let mut total_bytes = 0usize;
-    let queries: Vec<String> = queries
+    let query_array = queries;
+    let queries: Vec<String> = query_array
         .iter()
         .map(|query| {
             let query =
@@ -1051,6 +1052,10 @@ fn compare(
             query
         })
         .collect();
+    // SAFETY: a valid array datum; only its header is read.
+    if unsafe { (*query_array.into_array_type()).ndim } != 1 {
+        error!("postvec: compare() queries must be a one-dimensional text array");
+    }
     let rel = search_relation(relation);
     let resolve = |model| {
         let entry = load_search_entry(&rel, column_name, model);
@@ -1064,6 +1069,9 @@ fn compare(
     }
     if a.is_recursive() || b.is_recursive() {
         error!("postvec: compare() requires column-mode entries");
+    }
+    for entry in [&a, &b] {
+        warn_incomplete_arm(entry);
     }
     let rendered = render_filter(rel.oid, SEARCH_ALIAS, filter.as_ref().map(|j| &j.0), 2);
     let labels = comparison_labels(labels, queries.len() as i32, &rel, &a);
@@ -1448,6 +1456,34 @@ fn relevance_scores(
     })
 }
 
+/// Comparing an arm that is still being filled is allowed (it is read-only
+/// and live writes always leave some queue), but its ranking covers only
+/// the rows embedded so far: say so once per arm.
+fn warn_incomplete_arm(entry: &RegistryEntry) {
+    let reason = if entry.backfill_mode == "cursor" {
+        Some("its fill is still running")
+    } else if crate::api::registry::has_unfinished_migration(entry.id) {
+        Some("its conversion fill or migration is unfinished")
+    } else if Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT FROM postvec.jobs WHERE registry_id = $1)",
+        &[entry.id.into()],
+    )
+    .unwrap()
+    .unwrap_or(false)
+    {
+        Some("it has queued jobs")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        warning!(
+            "postvec: compare(): model {:?} is not fully embedded ({reason}); its results \
+             cover only the rows embedded so far",
+            entry.model
+        );
+    }
+}
+
 fn compare_ranked(
     queries: Vec<String>,
     [a, b]: [&RegistryEntry; 2],
@@ -1456,16 +1492,17 @@ fn compare_ranked(
     rendered: &RenderedFilter,
     labels: Vec<LabelGrades>,
 ) -> Vec<ComparisonRow> {
-    let rank = |entry: &RegistryEntry, vector: &[f32]| {
-        let sql =
-            postvec_core::search::semantic_keys_sql(entry, limit_n, rendered.predicate.as_deref());
+    let [a_sql, b_sql] = [a, b].map(|entry| {
+        postvec_core::search::semantic_keys_sql(entry, limit_n, rendered.predicate.as_deref())
+    });
+    let rank = |sql: &str, vector: &[f32]| {
         let vector = serialize_vector(vector);
         Spi::connect(|client| {
             let args = std::iter::once(vector.as_str().into())
                 .chain(rendered.values.iter().map(|v| v.as_str().into()))
                 .collect::<Vec<_>>();
             client
-                .select(sql.as_str(), None, &args)
+                .select(sql, None, &args)
                 .unwrap()
                 .map(|r| r.get::<String>(1).unwrap().unwrap())
                 .collect::<Vec<_>>()
@@ -1477,8 +1514,8 @@ fn compare_ranked(
         .zip(b_vectors)
         .enumerate()
         .map(|(index, ((query, av), bv))| {
-            let a_keys = rank(a, &av);
-            let b_keys = rank(b, &bv);
+            let a_keys = rank(&a_sql, &av);
+            let b_keys = rank(&b_sql, &bv);
             let (shared, rbo_at_k) = rank_agreement(&a_keys, &b_keys);
             let [(recall_a, ndcg_a), (recall_b, ndcg_b)] =
                 relevance_scores(&a_keys, &b_keys, &labels[index], limit_n as usize);
@@ -2743,7 +2780,16 @@ mod tests {
         assert!(crate::registry::search_entry("public", "docs", "body", None).is_none());
         assert_eq!(explicit(), "2");
         Spi::run("SELECT postvec.promote('docs','body','equal-width')").unwrap();
-        Spi::run("SELECT postvec.disable_model('docs','body','m',drop_column=>true)").unwrap();
+        // A quarantine proves nothing about the column it leaves behind.
+        crate::api::migrate::test_fixtures::assert_ab_refuses(
+            "PERFORM postvec.disable_model('docs','body','m',drop_column=>true)",
+            "cannot prove",
+        );
+        Spi::run(
+            "ALTER TABLE docs DROP COLUMN body_semantic;
+             SELECT postvec.disable_model('docs','body','m',drop_column=>true)",
+        )
+        .unwrap();
         assert_eq!(first(), "2");
         assert_eq!(RegistryEntry::load(challenger).unwrap().state, "active");
         Spi::run("UPDATE docs SET body='fresh' WHERE id=2").unwrap();
@@ -3122,6 +3168,7 @@ mod tests {
             "postvec.search_with_vector(text,text,real[],text,integer,real,integer,integer,jsonb)",
             "postvec.search_model(text,text,text,text,integer,real,integer,integer,jsonb)",
             "postvec.search_with_vector_model(text,text,text,real[],text,integer,real,integer,integer,jsonb)",
+            "postvec.compare(text,text,text[],text,text,integer,jsonb,regclass)",
         ] {
             let config = Spi::get_one_with_args::<Vec<String>>(
                 "SELECT proconfig FROM pg_proc WHERE oid = $1::regprocedure",

@@ -27,7 +27,7 @@ use crate::api::migrate::Migration;
 use crate::client::grpc::GrpcClient;
 use crate::client::{EmbedRoute, ErrorClass, InferenceClient, PvError, RavennaCode};
 use crate::registry::RegistryEntryDb as _;
-use crate::registry::{parse_vector, quote_ident, RegistryEntry};
+use crate::registry::{parse_vector, quote_ident, quote_literal, RegistryEntry};
 use crate::runtime;
 use crate::worker::{try_transaction, Counters};
 use pgrx::prelude::*;
@@ -73,7 +73,7 @@ fn seed_source(m: &Migration, target: &RegistryEntry) -> Option<RegistryEntry> {
         && source.table_name == target.table_name
         && source.source_column == target.source_column
         && !source.is_recursive()
-        && !source.triggers_missing()
+        && !source.triggers_inactive()
         && source.missing_dependency(&[]).is_none())
     .then_some(source)
 }
@@ -212,11 +212,11 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
     let column_watermark = |alias| {
         m.last_pk
             .as_deref()
-            .map(|w| entry.pk_watermark_clause(alias, w))
+            .map(|w| crate::registry::pk_watermark_clause(&entry, alias, w))
             .unwrap_or_default()
     };
     let rows: Vec<(String, Result<String, String>)> = if is_reembed {
-        let column_wm = column_watermark("");
+        let column_wm = column_watermark("t");
         // Reembed, two-phase: phase 1 reads keys + rendered
         // LENGTHS through the octet_length-sum expression — the database
         // never builds an over-ceiling row's text to measure it. Rust admits
@@ -240,15 +240,15 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
             let guard_col = quote_ident(&entry.source_column);
             format!(
                 "SELECT {pk} AS k, {len_expr} AS len
-                   FROM {tbl}
-                  WHERE {new_col} IS NULL AND {guard_col} IS NOT NULL{column_wm}
+                   FROM {tbl} t
+                  WHERE t.{new_col} IS NULL AND t.{guard_col} IS NOT NULL{column_wm}
                   ORDER BY {order}
                   LIMIT {limit}",
-                pk = entry.pk_text_expr(""),
-                len_expr = crate::registry::format_len_expr(&entry, ""),
+                pk = entry.pk_text_expr("t"),
+                len_expr = crate::registry::format_len_expr(&entry, "t"),
                 tbl = entry.qualified_table(),
                 new_col = quote_ident(&m.new_column),
-                order = entry.pk_order_expr(""),
+                order = entry.pk_order_expr("t"),
             )
         };
         let lens: Vec<(String, Option<i64>)> = Spi::connect(|c| {
@@ -380,10 +380,25 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
             );
             let pk = entry.pk_text_expr("t");
             let column_wm = column_watermark("t");
+            // A queued key names its row by value, not by spelling: numeric
+            // 1.0 and 1.00 are one row. Malformed keys match nothing.
+            let same_key = if entry.is_composite_pk() {
+                format!("j.pk_value = {pk}")
+            } else {
+                format!(
+                    "(CASE WHEN pg_catalog.pg_input_is_valid(j.pk_value, {lit}) \
+                     THEN j.pk_value::{ty} END) {eq} t.{col}",
+                    lit = quote_literal(&entry.pk_types[0]),
+                    ty = entry.pk_types[0],
+                    eq =
+                        crate::registry::pk_btree_operator(&entry, 3).unwrap_or_else(|| "=".into()),
+                    col = quote_ident(&entry.pk_columns[0]),
+                )
+            };
             let seed_predicate = donor.as_ref().map(|d| {
                 format!(" AND t.{src} IS NOT NULL
-                    AND NOT EXISTS (SELECT FROM postvec.jobs j WHERE j.registry_id IN ({donor},{target}) AND j.pk_value = {pk})
-                    AND NOT EXISTS (SELECT FROM postvec.jobs_dead j WHERE j.registry_id IN ({donor},{target}) AND j.pk_value = {pk})",
+                    AND NOT EXISTS (SELECT FROM postvec.jobs j WHERE j.registry_id IN ({donor},{target}) AND {same_key})
+                    AND NOT EXISTS (SELECT FROM postvec.jobs_dead j WHERE j.registry_id IN ({donor},{target}) AND {same_key})",
                     src = quote_ident(&entry.source_column), donor = d.id, target = entry.id)
             }).unwrap_or_default();
             budgeted(
@@ -1107,7 +1122,11 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        assert_eq!(state(), "aborted");
+        assert_eq!(
+            n("SELECT count(*) FROM postvec.migrations"),
+            0,
+            "the seed went with its dropped entry"
+        );
         assert!(crate::api::registry::column_type(resolve_test_docs(), "second_vec").is_none());
         Spi::run(
             "SELECT postvec.add_model('docs','body','m2','second_vec');
@@ -1218,6 +1237,284 @@ mod tests {
         assert_eq!(Spi::get_one::<Vec<i64>>(
             "SELECT array_agg(id) FROM docs WHERE second_vec IS NOT NULL",
         ).unwrap(), Some(vec![1]));
+    }
+
+    /// A queued donor job names its row by value: numeric 1.0 respelled as
+    /// 1.00 fires no key trigger, yet the stale donor vector must not seed.
+    #[pg_test]
+    fn ab_seed_skips_a_row_whose_queued_key_is_spelled_differently() {
+        seed_models();
+        Spi::run(
+            "CREATE TABLE nd (id numeric PRIMARY KEY, body text);
+             INSERT INTO nd VALUES (1.0, 'first'), (2.0, 'first');
+             SELECT postvec.enable('nd','body','m', backfill => false);
+             UPDATE nd SET body_semantic = '[1,0,0]';
+             DELETE FROM postvec.jobs;
+             UPDATE nd SET body = 'second' WHERE id = 1;
+             UPDATE nd SET id = 1.00 WHERE id = 1;
+             INSERT INTO postvec.jobs (registry_id, pk_value)
+             SELECT id, 'not a number' FROM postvec.registry",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<Vec<String>>(
+                "SELECT array_agg(pk_value ORDER BY pk_value) FROM postvec.jobs"
+            )
+            .unwrap(),
+            Some(vec!["1.0".to_string(), "not a number".to_string()])
+        );
+        let challenger = Spi::get_one::<i64>("SELECT postvec.add_model('nd','body','m2','bv')")
+            .unwrap()
+            .unwrap();
+        let mid = Spi::get_one_with_args::<i64>(
+            "SELECT id FROM postvec.migrations WHERE registry_id = $1",
+            &[challenger.into()],
+        )
+        .unwrap()
+        .unwrap();
+        let BatchRead::Work(batch) = read_migration_batch(mid, 10) else {
+            panic!("no seed batch")
+        };
+        assert_eq!(batch.pks, vec!["2.0"]);
+    }
+
+    fn n(sql: &str) -> i64 {
+        Spi::get_one::<i64>(sql).unwrap().unwrap()
+    }
+
+    fn has_column(column: &str) -> bool {
+        crate::api::registry::column_type(resolve_test_docs(), column).is_some()
+    }
+
+    /// Dropping an owned column consumes its registry row: a repeated discard
+    /// cannot drop an application column that reuses the name.
+    #[pg_test]
+    fn ab_repeated_discard_keeps_an_application_column() {
+        docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','bv',fill=>'embed');
+             SELECT postvec.disable_model('docs','body','m2',drop_column=>true);
+             ALTER TABLE docs ADD COLUMN bv text DEFAULT 'application data'",
+        )
+        .unwrap();
+        assert_eq!(
+            n("SELECT count(*) FROM postvec.registry WHERE model = 'm2'"),
+            0
+        );
+        assert_ab_refuses(
+            "PERFORM postvec.disable_model('docs','body','m2',drop_column=>true)",
+            "model \"m2\" is not enabled",
+        );
+        Spi::run("SELECT postvec.uninstall(drop_columns=>true)").unwrap();
+        assert_eq!(n("SELECT count(bv) FROM docs"), 4);
+    }
+
+    /// A retained column carries an exact ownership comment. Deferred cleanup
+    /// drops it through disable_model() or uninstall(); a same-name, same-type
+    /// replacement has no comment and is never dropped.
+    #[pg_test]
+    fn ab_retained_column_drops_only_with_its_ownership_proof() {
+        docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','bv',fill=>'embed');
+             SELECT postvec.disable_model('docs','body','m2')",
+        )
+        .unwrap();
+        assert!(Spi::get_one::<String>(
+            "SELECT col_description('docs'::regclass, attnum) FROM pg_attribute
+              WHERE attrelid = 'docs'::regclass AND attname = 'bv'"
+        )
+        .unwrap()
+        .unwrap_or_default()
+        .starts_with("postvec: retained vector column of registry entry"));
+        Spi::run("ALTER TABLE docs DROP COLUMN bv; ALTER TABLE docs ADD COLUMN bv vector(4)")
+            .unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.disable_model('docs','body','m2',drop_column=>true)",
+            "cannot prove it is the column it created",
+        );
+        Spi::run("SELECT postvec.uninstall(drop_columns=>true)").unwrap();
+        assert!(has_column("bv"), "the replacement survives uninstall");
+        assert!(
+            !has_column("body_semantic"),
+            "the live primary's column was dropped"
+        );
+
+        // Control: the original retained column is dropped later, once.
+        Spi::run(
+            "ALTER TABLE docs DROP COLUMN bv;
+             SELECT postvec.enable('docs','body','m', backfill => false);
+             SELECT postvec.add_model('docs','body','m2','bv',fill=>'embed');
+             SELECT postvec.disable_model('docs','body','m2');
+             SELECT postvec.disable_model('docs','body','m2',drop_column=>true)",
+        )
+        .unwrap();
+        assert!(!has_column("bv"));
+    }
+
+    /// Registering a model again keeps the record of its retained column.
+    #[pg_test]
+    fn ab_model_reuse_keeps_the_retained_columns_record() {
+        docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','v_one',fill=>'embed');
+             SELECT postvec.disable_model('docs','body','m2');
+             SELECT postvec.add_model('docs','body','m2','v_two',fill=>'embed')",
+        )
+        .unwrap();
+        assert_eq!(
+            n("SELECT count(*) FROM postvec.registry WHERE vector_column = 'v_one'"),
+            1
+        );
+        Spi::run("SELECT postvec.uninstall(drop_columns=>true)").unwrap();
+        assert!(!has_column("v_one") && !has_column("v_two"));
+    }
+
+    /// A retained chunk destination keeps its registry row when a column
+    /// model is added, and orphan teardown finds it past a retired A/B row.
+    #[pg_test]
+    fn ab_retained_destination_survives_registration_and_orphan_teardown() {
+        seed_models();
+        Spi::run(
+            "CREATE TABLE articles (id integer PRIMARY KEY, body text);
+             SELECT postvec.enable('articles','body','m2',chunking=>'recursive',
+                                   destination=>'article_chunks',backfill=>false);
+             SELECT postvec.disable('articles','body');
+             SELECT postvec.enable('articles','body','m',backfill=>false);
+             SELECT postvec.add_model('articles','body','m2','second_vec',fill=>'embed');
+             SELECT postvec.disable_model('articles','body','m2',drop_column=>true);
+             SELECT postvec.disable('articles','body');
+             DROP TABLE articles CASCADE",
+        )
+        .unwrap();
+        assert_eq!(
+            n("SELECT count(*) FROM postvec.registry WHERE destination_table = 'article_chunks'"),
+            1
+        );
+        Spi::run("SELECT postvec.disable('public.articles','body',drop_destination=>true)")
+            .unwrap();
+        assert_eq!(
+            n("SELECT count(*) FROM pg_class WHERE relname = 'article_chunks'"),
+            0
+        );
+    }
+
+    /// Retiring the entry that built the full-text index hands it to the
+    /// surviving entry; the survivor's own teardown removes it. A user index
+    /// on the survivor's name is never touched.
+    #[pg_test]
+    fn ab_retirement_hands_the_full_text_index_to_the_survivor() {
+        seed_models();
+        Spi::run(
+            "CREATE TABLE ftsd (id bigint PRIMARY KEY, body text);
+             SELECT postvec.enable('ftsd','body','m',backfill=>false,create_fts_index=>true)",
+        )
+        .unwrap();
+        let old = n("SELECT id FROM postvec.registry WHERE table_name = 'ftsd'");
+        let new = n("SELECT postvec.add_model('ftsd','body','m2','bv',fill=>'embed')");
+        Spi::run(
+            "UPDATE postvec.registry SET backfill_mode = 'done' WHERE model = 'm2';
+             SELECT postvec.promote('ftsd','body','m2');
+             SELECT postvec.disable_model('ftsd','body','m',drop_column=>true)",
+        )
+        .unwrap();
+        let owned = |name: &str| {
+            n(&format!(
+                "SELECT count(*) FROM pg_class c JOIN pg_depend d ON d.objid = c.oid
+                  AND d.deptype = 'x' WHERE c.relname = '{name}'"
+            ))
+        };
+        assert_eq!(owned(&format!("postvec_fts_{new}")), 1);
+        assert_eq!(
+            n(&format!(
+                "SELECT count(*) FROM pg_class WHERE relname = 'postvec_fts_{old}'"
+            )),
+            0
+        );
+        Spi::run("SELECT postvec.disable('ftsd','body')").unwrap();
+        assert_eq!(
+            n(&format!(
+                "SELECT count(*) FROM pg_class WHERE relname = 'postvec_fts_{new}'"
+            )),
+            0
+        );
+
+        // A taken name: the user's index stays, postvec's own is dropped.
+        Spi::run(
+            "CREATE TABLE ftsu (id bigint PRIMARY KEY, body text);
+             SELECT postvec.enable('ftsu','body','m',backfill=>false,create_fts_index=>true)",
+        )
+        .unwrap();
+        let old =
+            n("SELECT id FROM postvec.registry WHERE table_name = 'ftsu' AND state <> 'disabled'");
+        let new = n("SELECT postvec.add_model('ftsu','body','m2','bv',fill=>'embed')");
+        Spi::run(&format!(
+            "CREATE INDEX postvec_fts_{new} ON ftsu (id);
+             UPDATE postvec.registry SET backfill_mode = 'done' WHERE id = {new};
+             SELECT postvec.promote('ftsu','body','m2');
+             SELECT postvec.disable_model('ftsu','body','m')"
+        ))
+        .unwrap();
+        assert_eq!(
+            n(&format!(
+                "SELECT count(*) FROM pg_class WHERE relname = 'postvec_fts_{old}'"
+            )),
+            0
+        );
+        assert_eq!(
+            n(&format!(
+                "SELECT count(*) FROM pg_class WHERE relname = 'postvec_fts_{new}'"
+            )),
+            1
+        );
+    }
+
+    /// Promotion requires the target's sync triggers to fire: a disabled
+    /// UPDATE trigger, a missing key trigger, or a disabled partition clone.
+    #[pg_test]
+    fn ab_promotion_refuses_triggers_that_do_not_fire() {
+        docs_enabled();
+        let id = n("SELECT postvec.add_model('docs','body','m2','bv',fill=>'embed')");
+        Spi::run("UPDATE postvec.registry SET backfill_mode = 'done' WHERE model = 'm2'").unwrap();
+        Spi::run(&format!(
+            "ALTER TABLE docs DISABLE TRIGGER postvec_upd_{id}"
+        ))
+        .unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.promote('docs','body','m2')",
+            "missing or disabled",
+        );
+        Spi::run(&format!(
+            "ALTER TABLE docs ENABLE TRIGGER postvec_upd_{id}; DROP TRIGGER postvec_pk_{id} ON docs"
+        ))
+        .unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.promote('docs','body','m2')",
+            "missing or disabled",
+        );
+
+        Spi::run(
+            "CREATE TABLE pdocs (id bigint PRIMARY KEY, body text) PARTITION BY RANGE (id);
+             CREATE TABLE pdocs_1 PARTITION OF pdocs FOR VALUES FROM (0) TO (100);
+             CREATE TABLE pdocs_2 PARTITION OF pdocs FOR VALUES FROM (100) TO (200);
+             SELECT postvec.enable('pdocs','body','m',backfill=>false,trigger_mode=>'row')",
+        )
+        .unwrap();
+        let id = n("SELECT postvec.add_model('pdocs','body','m2','bv',fill=>'embed')");
+        Spi::run(&format!(
+            "UPDATE postvec.registry SET backfill_mode = 'done' WHERE id = {id};
+             ALTER TABLE pdocs_1 DISABLE TRIGGER postvec_upd_{id}"
+        ))
+        .unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.promote('pdocs','body','m2')",
+            "missing or disabled",
+        );
+        Spi::run(&format!(
+            "ALTER TABLE pdocs_1 ENABLE TRIGGER postvec_upd_{id};
+             SELECT postvec.promote('pdocs','body','m2')"
+        ))
+        .unwrap();
     }
 
     #[pg_test]

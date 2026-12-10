@@ -762,7 +762,7 @@ pub async fn in_use_columns(
             // registry entries. That is knowledge, not a gap.
             continue;
         }
-        for entry in &facts.registry {
+        for entry in facts.registry.iter().filter(|e| e.state != "disabled") {
             if space_is_servable(&after, &entry.model) || !space_is_servable(&before, &entry.model)
             {
                 continue;

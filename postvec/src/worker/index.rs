@@ -331,15 +331,16 @@ pub fn record_build_failure(id: i64, err: &str) {
     .unwrap();
     warning!(
         "postvec: automatic vector index build for {}.{}.{} failed and is parked: {err}; \
-         fix the cause, then run SELECT postvec.create_vector_index({tbl}, {col}) — its \
-         readiness check clears the parked error (a suitable index you build yourself \
-         counts too)",
+         fix the cause, then run SELECT postvec.create_vector_index_model({tbl}, {col}, \
+         {model}) — its readiness check clears the parked error (a suitable index you build \
+         yourself counts too)",
         entry.table_schema,
         entry.table_name,
         entry.source_column,
         tbl =
             crate::registry::quote_literal(&format!("{}.{}", entry.table_schema, entry.table_name)),
         col = crate::registry::quote_literal(&entry.source_column),
+        model = crate::registry::quote_literal(&entry.model),
     );
 }
 

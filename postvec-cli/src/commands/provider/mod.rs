@@ -2182,7 +2182,7 @@ pub async fn columns_bound_to(
         if !facts.exists || facts.postvec.is_none() {
             continue;
         }
-        for entry in &facts.registry {
+        for entry in facts.registry.iter().filter(|e| e.state != "disabled") {
             let space = entry.space.as_deref().unwrap_or(&entry.model);
             let by_name = served.iter().any(|(n, _, _)| *n == entry.model);
             let current = if by_name {

@@ -225,11 +225,21 @@ SELECT reg.id,
        EXISTS (SELECT 1 FROM pg_attribute a
                 WHERE a.attrelid = reg.vec_rel AND a.attname = reg.vector_column
                   AND a.attnum > 0 AND NOT a.attisdropped) AS vector_column_exists,
+       -- Generated triggers that fire for ordinary writes: present and
+       -- enabled on the table and on every partition's clone.
        (SELECT count(*)::bigint FROM pg_trigger t
          WHERE t.tgrelid = reg.rel AND NOT t.tgisinternal
            AND t.tgname IN ('postvec_ins_' || reg.id, 'postvec_upd_' || reg.id,
                             'postvec_pk_' || reg.id, 'postvec_del_' || reg.id,
-                            'postvec_trunc_' || reg.id))                 AS trigger_count,
+                            'postvec_trunc_' || reg.id)
+           AND t.tgenabled IN ('O', 'A')
+           AND NOT EXISTS (SELECT 1 FROM pg_trigger c
+                            WHERE c.tgname = t.tgname AND c.tgenabled NOT IN ('O', 'A')
+                              AND c.tgrelid IN (SELECT relid FROM pg_partition_tree(reg.rel))))
+                                                                     AS trigger_count,
+       CASE WHEN COALESCE(to_jsonb(reg) ->> 'trigger_mode', 'statement') = 'none' THEN 1
+            WHEN COALESCE(to_jsonb(reg) ->> 'chunking', 'none') = 'recursive' THEN 5
+            ELSE 4 END::bigint                                       AS expected_triggers,
        -- The managed chunk destination of a recursive entry (NULL for a
        -- column-mode entry, and on an older schema without the columns).
        CASE WHEN to_jsonb(reg) ->> 'destination_table' IS NOT NULL

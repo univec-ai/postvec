@@ -434,12 +434,16 @@ impl Migration {
     }
 }
 
-pub(crate) fn start_seed(source: &RegistryEntry, target: &RegistryEntry) {
+/// The direct converter from the source entry's space into `target_space`.
+pub(crate) fn seed_converter(source: &RegistryEntry, target_space: &str) -> String {
     let source_space = source.space.as_deref().unwrap_or(&source.model);
+    resolve_convert(source_space, target_space)
+        .unwrap_or_else(|e| error!("postvec: {e}; use fill => 'embed'"))
+}
+
+pub(crate) fn start_seed(source: &RegistryEntry, target: &RegistryEntry, converter: &str) {
     let target_space = target.space.as_deref().unwrap_or(&target.model);
-    let converter = resolve_convert(source_space, target_space)
-        .unwrap_or_else(|e| error!("postvec: {e}; use fill => 'embed'"));
-    if let Some(provider) = crate::api::registry::external_provider_of_converter(&converter) {
+    if let Some(provider) = crate::api::registry::external_provider_of_converter(converter) {
         notice!("postvec: conversion route {converter:?} will send stored vectors to external provider {provider:?}");
     }
     let route = JsonB(serde_json::json!({
@@ -1114,8 +1118,11 @@ fn migration_abort(migration_id: i64) {
 /// Row locks on an entry and its migration, registry first, after the table
 /// locks: statements that follow read what a concurrent verb committed.
 pub(crate) fn lock_rows(registry_id: i64, migration_id: i64) {
+    // NO KEY UPDATE: a writer's job insert takes FOR KEY SHARE on this row
+    // through the jobs foreign key; FOR UPDATE would make it wait behind the
+    // batch and deadlock with the write-back on the writer's source row.
     Spi::run_with_args(
-        "SELECT FROM postvec.registry WHERE id = $1 FOR UPDATE",
+        "SELECT FROM postvec.registry WHERE id = $1 FOR NO KEY UPDATE",
         &[registry_id.into()],
     )
     .unwrap();

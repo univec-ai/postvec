@@ -168,6 +168,13 @@ INSERT INTO docs_chunks (postvec_source_pk, postvec_chunk_seq, postvec_char_star
                          postvec_char_end, chunk_text, body_semantic)
 VALUES (1, 0, 0, 5, 'ready', '[1,2,3]'), (1, 1, 5, 13, 'document', NULL);
 
+-- A column-mode cursor fill caught mid-walk: releases before 0.7.0 walked in
+-- the key's text order, so the upgrade restarts it from the first key.
+CREATE TABLE wide (id bigint PRIMARY KEY, body text);
+SELECT postvec.enable('public.wide', 'body', 'm', backfill => false);
+UPDATE postvec.registry SET backfill_mode = 'cursor', backfill_watermark = '1000'
+ WHERE table_name = 'wide';
+
 -- A dead-lettered job.
 INSERT INTO postvec.jobs_dead (job_id, registry_id, pk_value, op, last_error)
 SELECT 0, r.id, '2', 'embed', 'seeded dead job'
@@ -219,13 +226,17 @@ echo "    ok  parked across the version skew: no claims, no writes, no heartbeat
 # 2. The upgrade itself. The data check runs inside the ALTER EXTENSION
 # transaction: the script holds the schema lock exclusively, so the worker
 # cannot act on the new schema before these rows have been compared.
-DURING="$("${PSQL[@]}" -d upg -At <<SQL | tail -1
+DURING_OUT="$("${PSQL[@]}" -d upg -At <<SQL
 BEGIN;
 ALTER EXTENSION postvec UPDATE;
+SELECT 'watermark:' || coalesce(backfill_watermark, 'reset') FROM postvec.registry WHERE table_name = 'wide';
 $DIGEST_SQL;
 COMMIT;
 SQL
 )"
+DURING="$(tail -1 <<<"$DURING_OUT")"
+grep -qx 'watermark:reset' <<<"$DURING_OUT" \
+    || fail "the upgrade did not restart the in-flight cursor fill ($(grep '^watermark:' <<<"$DURING_OUT"))"
 [ "$DURING" = "$BEFORE" ] || fail "rows changed during the upgrade
   before: $BEFORE
   after:  $DURING"

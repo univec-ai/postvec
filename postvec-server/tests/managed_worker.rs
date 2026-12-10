@@ -343,8 +343,9 @@ async fn exercise(dsn: &str) -> Result<()> {
         "SELECT body_semantic::text='[9,1,2]' FROM composite",
     )
     .await?;
-    // A cursor keeps feeding while trigger jobs stay pending.
-    db.execute("CREATE TABLE busy(id int PRIMARY KEY,body text);INSERT INTO busy SELECT g,'row '||g FROM generate_series(1,3) g;
+    // A cursor keeps feeding while trigger jobs stay pending, and walks integer
+    // keys in their own order (as text, 10 sorts before 2).
+    db.execute("CREATE TABLE busy(id int PRIMARY KEY,body text);INSERT INTO busy SELECT g,'row '||g FROM generate_series(1,300) g;
         SELECT postvec.enable('busy','body','fixture',backfill_mode=>'cursor');
         INSERT INTO postvec.jobs(registry_id,pk_value,not_before) SELECT id,'999',now()+interval '1 hour' FROM postvec.registry WHERE table_name='busy'").await?;
     wait(

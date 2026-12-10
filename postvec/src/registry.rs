@@ -24,17 +24,15 @@ pub trait RegistryEntryDb: Sized {
         lock_relation: bool,
     ) -> Option<String>;
     fn truncate_sentinel_missing(&self) -> bool;
+    fn trigger_names(&self) -> Vec<String>;
     fn triggers_missing(&self) -> bool;
+    /// Missing, or present but not firing for ordinary writes: what a
+    /// readiness check (promotion, seeding) must refuse.
+    fn triggers_inactive(&self) -> bool;
     fn from_row(row: &pgrx::spi::SpiHeapTupleData) -> Self;
     fn load(id: i64) -> Option<RegistryEntry>;
+    /// The live primary entry of a source column (tests and single-entry callers).
     fn load_active(schema: &str, table: &str, column: &str) -> Option<RegistryEntry>;
-    fn load_any(schema: &str, table: &str, column: &str) -> Option<RegistryEntry>;
-    fn load_by_cols(
-        schema: &str,
-        table: &str,
-        column: &str,
-        active_only: bool,
-    ) -> Option<RegistryEntry>;
 }
 
 impl RegistryEntryDb for RegistryEntry {
@@ -670,45 +668,50 @@ impl RegistryEntryDb for RegistryEntry {
         .unwrap_or(0);
         n < 1
     }
+    fn trigger_names(&self) -> Vec<String> {
+        let kinds: &[&str] = if self.trigger_mode == "none" {
+            &["trunc"]
+        } else if self.is_recursive() {
+            // Deletions must purge the document's chunks.
+            &["ins", "upd", "pk", "del", "trunc"]
+        } else {
+            &["ins", "upd", "pk", "trunc"]
+        };
+        kinds
+            .iter()
+            .map(|k| format!("postvec_{k}_{}", self.id))
+            .collect()
+    }
     fn triggers_missing(&self) -> bool {
         if self.trigger_mode == "none" {
             return self.truncate_sentinel_missing();
         }
-        if self.is_recursive() {
-            // A recursive entry also carries the DELETE trigger (deletions
-            // must purge the document's chunks), so its expected set is
-            // five, not three.
-            let n = Spi::get_one_with_args::<i64>(
-                "SELECT count(*) FROM pg_trigger
-                  WHERE tgrelid = to_regclass($1)
-                    AND tgname IN ($2, $3, $4, $5, $6)",
-                &[
-                    self.qualified_table().as_str().into(),
-                    format!("postvec_ins_{}", self.id).into(),
-                    format!("postvec_upd_{}", self.id).into(),
-                    format!("postvec_pk_{}", self.id).into(),
-                    format!("postvec_del_{}", self.id).into(),
-                    format!("postvec_trunc_{}", self.id).into(),
-                ],
-            )
-            .unwrap_or(Some(0))
-            .unwrap_or(0);
-            return n < 5;
-        }
+        let names = self.trigger_names();
         let n = Spi::get_one_with_args::<i64>(
             "SELECT count(*) FROM pg_trigger
-              WHERE tgrelid = to_regclass($1)
-                AND tgname IN ($2, $3, $4)",
-            &[
-                self.qualified_table().as_str().into(),
-                format!("postvec_ins_{}", self.id).into(),
-                format!("postvec_upd_{}", self.id).into(),
-                format!("postvec_trunc_{}", self.id).into(),
-            ],
+              WHERE tgrelid = to_regclass($1) AND tgname = ANY($2)",
+            &[self.qualified_table().as_str().into(), names.clone().into()],
         )
         .unwrap_or(Some(0))
         .unwrap_or(0);
-        n < 3
+        n < names.len() as i64
+    }
+    fn triggers_inactive(&self) -> bool {
+        // Disabled or replica-only triggers (ALTER TABLE ... DISABLE TRIGGER),
+        // on the table or on a partition's clone, do not fire for writes.
+        self.triggers_missing()
+            || Spi::get_one_with_args::<bool>(
+                "SELECT EXISTS(SELECT FROM pg_trigger
+                  WHERE (tgrelid = to_regclass($1)
+                         OR tgrelid IN (SELECT relid FROM pg_partition_tree(to_regclass($1))))
+                    AND tgname = ANY($2) AND tgenabled NOT IN ('O','A'))",
+                &[
+                    self.qualified_table().as_str().into(),
+                    self.trigger_names().into(),
+                ],
+            )
+            .unwrap_or(Some(true))
+            .unwrap_or(true)
     }
     fn from_row(row: &pgrx::spi::SpiHeapTupleData) -> Self {
         RegistryEntry {
@@ -752,41 +755,43 @@ impl RegistryEntryDb for RegistryEntry {
         })
     }
     fn load_active(schema: &str, table: &str, column: &str) -> Option<RegistryEntry> {
-        Self::load_by_cols(schema, table, column, true)
-    }
-    fn load_any(schema: &str, table: &str, column: &str) -> Option<RegistryEntry> {
-        Self::load_by_cols(schema, table, column, false)
-    }
-    fn load_by_cols(
-        schema: &str,
-        table: &str,
-        column: &str,
-        active_only: bool,
-    ) -> Option<RegistryEntry> {
-        let q = format!(
-            "{} WHERE table_schema = $1 AND table_name = $2 AND source_column = $3{}",
-            Self::SELECT,
-            if active_only {
-                " AND state <> 'disabled'"
-            } else {
-                ""
-            }
-        );
-        Spi::connect(|client| {
-            let table = client
-                .select(
-                    q.as_str(),
-                    Some(1),
-                    &[schema.into(), table.into(), column.into()],
-                )
-                .ok()?;
-            table
-                .into_iter()
-                .next()
-                .map(|row| RegistryEntry::from_row(&row))
-        })
+        crate::registry::search_entry(schema, table, column, None)
     }
 }
+
+/// The schema-qualified default btree operator (strategy 3 is `=`, 5 is `>`)
+/// of a single-column key type that lives outside `pg_catalog`. Unqualified,
+/// such an operator can resolve through an implicit text cast when its schema
+/// is off the worker's search path (citext in `extensions`), while ORDER BY
+/// always uses the opclass, so a watermark would skip rows. None for built-in
+/// types, composite keys and types without a default btree opclass.
+pub(crate) fn pk_btree_operator(entry: &RegistryEntry, strategy: i16) -> Option<String> {
+    if entry.is_composite_pk() {
+        return None;
+    }
+    Spi::get_one_with_args::<String>(
+        "SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname)
+           FROM pg_type ty
+           JOIN pg_opclass c ON c.opcdefault
+                AND c.opcintype = CASE ty.typtype WHEN 'd' THEN ty.typbasetype ELSE ty.oid END
+           JOIN pg_am a ON a.oid = c.opcmethod AND a.amname = 'btree'
+           JOIN pg_amop ao ON ao.amopfamily = c.opcfamily AND ao.amopstrategy = $2
+                AND ao.amoplefttype = c.opcintype AND ao.amoprighttype = c.opcintype
+           JOIN pg_operator o ON o.oid = ao.amopopr
+           JOIN pg_namespace n ON n.oid = o.oprnamespace
+          WHERE ty.oid = pg_catalog.to_regtype($1) AND n.nspname <> 'pg_catalog'",
+        &[entry.pk_types[0].as_str().into(), strategy.into()],
+    )
+    .ok()
+    .flatten()
+}
+
+/// The cursor watermark, compared with the key type's own ordering operator.
+pub(crate) fn pk_watermark_clause(entry: &RegistryEntry, alias: &str, watermark: &str) -> String {
+    let gt = pk_btree_operator(entry, 5);
+    entry.pk_watermark_clause_op(alias, watermark, gt.as_deref().unwrap_or(">"))
+}
+
 pub(crate) fn check_legacy_execute(signature: &str) {
     check_legacy_execute_as(signature, unsafe { pg_sys::GetUserId() });
 }
@@ -869,11 +874,20 @@ pub(crate) fn select_source_entry(
                 error!("postvec: {schema}.{table}.{column} has multiple retained entries with models {models:?}; select one with disable_model()");
             }
             if second.state != "disabled" {
-                error!("postvec: {schema}.{table}.{column} has multiple entries; use the model-specific function");
+                error!("postvec: {schema}.{table}.{column} has multiple entries; name the model with the _model variant (disable_model(), create_vector_index_model(), retry_dead_model())");
             }
         }
     }
     Some(first)
+}
+
+pub(crate) fn not_enabled(schema: &str, table: &str, column: &str, model: Option<&str>) -> ! {
+    match model {
+        Some(model) => {
+            error!("postvec: model {model:?} is not enabled for {schema}.{table}.{column}")
+        }
+        None => error!("postvec: {schema}.{table}.{column} is not enabled"),
+    }
 }
 
 pub(crate) fn search_entry(

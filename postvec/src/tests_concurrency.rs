@@ -283,6 +283,106 @@ mod tests {
         fx.cleanup();
     }
 
+    /// The conversion fill holds the challenger's registry row while it
+    /// writes back. A writer's job insert checks that row through the jobs
+    /// foreign key (FOR KEY SHARE); it must not wait behind the fill, or the
+    /// write-back waiting on the writer's source row deadlocks with it.
+    #[pg_test]
+    fn ab_seed_write_back_lets_a_writer_enqueue() {
+        use crate::worker::migrate::{
+            apply_migration_batch, read_migration_batch, run_inference, BatchRead,
+        };
+        let fx = Fixture::new("cc_seed");
+        let mut setup = fx.session();
+        setup_entry(&mut setup, "cc_seed", "clicks int DEFAULT 0,", "");
+        setup
+            .batch_execute(
+                "INSERT INTO postvec.models (name, model_type, source_model, target_model, target_dim, raw)
+                 VALUES ('cc_seed_b','embed',NULL,'cc_seed_b',4,'{}'),
+                        ('cc_seed_conv','convert','m','cc_seed_b',4,'{}')
+                 ON CONFLICT (name) DO NOTHING;
+                 INSERT INTO cc_seed (body, body_semantic) VALUES ('first','[1,0,0]'), ('other','[0,1,0]');
+                 DELETE FROM postvec.jobs;
+                 SELECT postvec.add_model('cc_seed','body','cc_seed_b','bv');",
+            )
+            .unwrap();
+        let (mid, target) = Spi::get_two::<i64, i64>(
+            "SELECT m.id, m.registry_id FROM postvec.migrations m
+               JOIN postvec.registry r ON r.id = m.registry_id WHERE r.table_name = 'cc_seed'",
+        )
+        .unwrap();
+        let (mid, target) = (mid.unwrap(), target.unwrap());
+        let BatchRead::Work(batch) = read_migration_batch(mid, 10) else {
+            panic!("no seed batch")
+        };
+        // This backend now holds the fill's registry lock, as the worker does.
+        let mut writer = fx.session();
+        writer
+            .batch_execute(
+                "SET lock_timeout = '2s';
+                 UPDATE cc_seed SET clicks = clicks + 1, body = 'second' WHERE body = 'first'",
+            )
+            .expect("the writer's job insert must not wait behind the conversion fill");
+        let client = crate::jobs::mock::MockClient::new(4).with_convert_dim(4);
+        let results = run_inference(&client, &batch, 1000).unwrap();
+        apply_migration_batch(&batch, &results);
+        assert_eq!(
+            Spi::get_one_with_args::<i64>(
+                "SELECT count(*) FROM cc_seed WHERE body = 'second' AND bv IS NULL
+                   AND EXISTS (SELECT FROM postvec.jobs WHERE registry_id = $1)",
+                &[target.into()],
+            )
+            .unwrap(),
+            Some(1),
+            "the edited row keeps no converted stale vector and has its own job"
+        );
+        // This backend keeps the fill's row locks until the test transaction
+        // ends, so the fixture rows stay for the next Fixture::new(); only the
+        // queue is cleared now, which no other test may see.
+        writer
+            .batch_execute(
+                "DELETE FROM postvec.jobs WHERE registry_id IN
+                 (SELECT id FROM postvec.registry WHERE table_name = 'cc_seed')",
+            )
+            .unwrap();
+    }
+
+    /// add_model() plans the model (possibly a network probe for its
+    /// dimension) under the lifecycle lock, so writers are not held.
+    #[pg_test]
+    fn ab_add_model_planning_allows_source_writes() {
+        let fx = Fixture::new("cc_ab_add");
+        let mut holder = fx.session();
+        setup_entry(&mut holder, "cc_ab_add", "", "");
+        holder
+            .batch_execute(
+                "INSERT INTO postvec.models (name,model_type,target_model,target_dim,raw)
+                VALUES ('cc_add_b','embed','cc_add_b',3,'{}') ON CONFLICT (name) DO NOTHING",
+            )
+            .unwrap();
+        holder
+            .batch_execute("BEGIN; LOCK TABLE postvec.models IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let mut adder = fx.session();
+        let pid = backend_pid(&mut adder);
+        let run = std::thread::spawn(move || {
+            adder.query_one(
+                "SELECT postvec.add_model('cc_ab_add','body','cc_add_b','second_vec',fill=>'embed')",
+                &[],
+            )
+        });
+        wait_until_blocked(pid);
+        let mut writer = fx.session();
+        writer
+            .batch_execute(
+                "SET lock_timeout='1s'; INSERT INTO cc_ab_add(body) VALUES ('write during planning')",
+            )
+            .unwrap();
+        holder.batch_execute("COMMIT").unwrap();
+        run.join().unwrap().unwrap();
+        fx.cleanup();
+    }
+
     #[pg_test]
     fn ab_migration_preflight_allows_source_writes() {
         let fx = Fixture::new("cc_ab_preflight");

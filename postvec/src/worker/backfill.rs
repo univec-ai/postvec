@@ -77,10 +77,12 @@ pub fn enqueue_chunks(chunk: i32, recursive_only: bool) -> i64 {
             continue;
         }
 
+        // Every key expression is qualified with `t`: an unqualified ORDER BY
+        // would bind to the text output column and walk the keys in text order.
         let wm = entry
             .backfill_watermark
             .as_deref()
-            .map(|w| entry.pk_watermark_clause("", w))
+            .map(|w| crate::registry::pk_watermark_clause(&entry, "t", w))
             .unwrap_or_default();
         // Column mode: rows still missing their vector. Recursive mode: the
         // vector lives per chunk in the destination, so eligibility is source
@@ -88,18 +90,18 @@ pub fn enqueue_chunks(chunk: i32, recursive_only: bool) -> i64 {
         let vec_pred = if entry.is_recursive() {
             String::new()
         } else {
-            format!(" AND {} IS NULL", quote_ident(&entry.vector_column))
+            format!(" AND t.{} IS NULL", quote_ident(&entry.vector_column))
         };
         let pks: Vec<String> = Spi::connect(|c| {
             let q = format!(
-                "SELECT {pk} FROM {tbl}
-                  WHERE {src} IS NOT NULL{vec_pred}{wm}
+                "SELECT {pk} FROM {tbl} t
+                  WHERE t.{src} IS NOT NULL{vec_pred}{wm}
                   ORDER BY {order}
                   LIMIT {chunk}",
-                pk = entry.pk_text_expr(""),
+                pk = entry.pk_text_expr("t"),
                 tbl = entry.qualified_table(),
                 src = quote_ident(&entry.source_column),
-                order = entry.pk_order_expr(""),
+                order = entry.pk_order_expr("t"),
             );
             let t = c
                 .select(q.as_str(), None, &[])
@@ -259,6 +261,54 @@ mod tests {
         assert_eq!(mode.as_deref(), Some("done"));
         // A further pass is a no-op.
         assert_eq!(enqueue_chunks(4, false), 0);
+    }
+
+    fn feed_until_done(chunk: i32) {
+        for _ in 0..100 {
+            drain_queue();
+            if enqueue_chunks(chunk, false) == 0 {
+                break;
+            }
+        }
+        drain_queue();
+    }
+
+    /// Integer keys sort differently as text (1, 10, 100, 2, ...): the chunk
+    /// must be read in the key's native order or the watermark skips rows.
+    #[pg_test]
+    fn cursor_backfill_walks_integer_keys_in_native_order() {
+        seed_docs(30);
+        feed_until_done(4);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM docs WHERE body_semantic IS NULL").unwrap(),
+            Some(0),
+            "every row was fed"
+        );
+    }
+
+    /// A key type whose operators live off the worker's search path (citext
+    /// in its own schema) is compared with its own ordering operator, the one
+    /// ORDER BY uses, not text's through the implicit cast.
+    #[pg_test]
+    fn cursor_backfill_orders_off_path_key_types_by_their_own_operator() {
+        Spi::run(
+            "CREATE SCHEMA cx;
+             CREATE EXTENSION citext SCHEMA cx;
+             INSERT INTO postvec.models (name, model_type, target_model, target_dim, raw)
+             VALUES ('m','embed','m',3,'{}'::jsonb) ON CONFLICT (name) DO NOTHING;
+             CREATE TABLE ck (id cx.citext COLLATE \"C\" PRIMARY KEY, body text);
+             INSERT INTO ck VALUES ('A','a'), ('b','b'), ('C','c'), ('d','d');
+             SELECT postvec.enable('ck','body','m', backfill_mode => 'cursor');
+             SET LOCAL search_path TO public",
+        )
+        .unwrap();
+        feed_until_done(2);
+        Spi::run("RESET search_path").unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM ck WHERE body_semantic IS NULL").unwrap(),
+            Some(0),
+            "every key was fed"
+        );
     }
 
     /// Trigger traffic below a chunk does not stop the cursor.

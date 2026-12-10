@@ -222,13 +222,22 @@ echo "== postvec dump/restore smoke passed =="
 CREATE EXTENSION vector;
 CREATE EXTENSION postvec;
 INSERT INTO postvec.models (name, model_type, source_model, target_model, target_dim, raw)
-VALUES ('a','embed',NULL,'a',3,'{}'), ('b','embed',NULL,'b',3,'{}'), ('a-b','convert','a','b',3,'{}');
+VALUES ('a','embed',NULL,'a',3,'{}'), ('b','embed',NULL,'b',3,'{}'), ('a-b','convert','a','b',3,'{}'),
+       ('c','embed',NULL,'c',3,'{}'), ('d','embed',NULL,'d',3,'{}');
 CREATE TABLE trial_docs (id bigint PRIMARY KEY, body text);
 INSERT INTO trial_docs VALUES (1,'one'), (2,'two');
 SELECT postvec.enable('trial_docs','body','a',backfill=>false);
 UPDATE trial_docs SET body_semantic = CASE id WHEN 1 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END;
 SELECT postvec.add_model('trial_docs','body','b','body_b');
 UPDATE trial_docs SET body_b = CASE id WHEN 2 THEN '[1,0,0]'::vector ELSE '[0,1,0]'::vector END;
+-- Retained columns: c keeps postvec's ownership comment, d is replaced by an
+-- application column of the same name and type (which renumbers attributes).
+SELECT postvec.add_model('trial_docs','body','c','body_c',fill=>'embed');
+SELECT postvec.disable_model('trial_docs','body','c');
+SELECT postvec.add_model('trial_docs','body','d','body_d',fill=>'embed');
+SELECT postvec.disable_model('trial_docs','body','d');
+ALTER TABLE trial_docs DROP COLUMN body_d;
+ALTER TABLE trial_docs ADD COLUMN body_d vector(3);
 SQL
 "$BIN/pg_dump" -d ab_src -f "$WORK/ab.sql"
 "$BIN/createdb" ab_dst
@@ -252,6 +261,20 @@ BEGIN
         RAISE EXCEPTION 'restored arms did not both enqueue';
     END IF;
     PERFORM postvec.migration_abort(mid);
+END $$;
+DO $$
+BEGIN
+    PERFORM postvec.disable_model('trial_docs','body','c',drop_column=>true);
+    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'trial_docs'::regclass
+                AND attname = 'body_c' AND NOT attisdropped) THEN
+        RAISE EXCEPTION 'the restored ownership comment did not allow the deferred drop';
+    END IF;
+    BEGIN
+        PERFORM postvec.disable_model('trial_docs','body','d',drop_column=>true);
+        RAISE EXCEPTION 'an unproven replacement column was dropped';
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM NOT LIKE '%cannot prove%' THEN RAISE; END IF;
+    END;
 END $$;
 SQL
 echo "== postvec A/B dump/restore smoke passed =="

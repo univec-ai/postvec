@@ -421,26 +421,36 @@ fn assert_column_unclaimed(schema: &str, table: &str, vec_col: &str) {
 /// `disable()` and [`quarantine_entry`].
 pub(crate) fn teardown_entry_objects(entry: &RegistryEntry, relation_exists: bool) {
     let id = entry.id;
+    // Only the objects this entry's mode creates, so a healthy teardown
+    // prints no "does not exist" notices; IF EXISTS keeps a partial one safe.
+    let (triggers, functions): (&[&str], bool) = if entry.is_recursive() {
+        (&["ins", "upd", "pk", "del", "trunc"], false)
+    } else if entry.trigger_mode == "none" {
+        (&["trunc"], false)
+    } else {
+        (&["ins", "upd", "pk", "trunc"], true)
+    };
     let mut ddl = String::new();
     if relation_exists {
         let qtable = entry.qualified_table();
-        // "del" exists only for recursive entries; IF EXISTS makes the list
-        // uniform across modes.
-        for trg in ["ins", "upd", "pk", "del", "trunc"] {
+        for trg in triggers {
             ddl.push_str(&format!(
                 "DROP TRIGGER IF EXISTS {name} ON {qtable};\n",
                 name = quote_ident(&format!("postvec_{trg}_{id}")),
             ));
         }
     }
-    // Per-entry generated functions exist only for column-mode entries; the
-    // recursive trigger functions are shared extension objects and are never
-    // dropped here.
+    // Per-entry generated functions exist only for synced column-mode
+    // entries; the recursive trigger functions are shared extension objects.
+    if functions {
+        for f in ["ins", "upd", "pk"] {
+            ddl.push_str(&format!(
+                "DROP FUNCTION IF EXISTS postvec.trg_{f}_{id}();\n"
+            ));
+        }
+    }
     ddl.push_str(&format!(
-        "DROP FUNCTION IF EXISTS postvec.trg_ins_{id}();\n\
-         DROP FUNCTION IF EXISTS postvec.trg_upd_{id}();\n\
-         DROP FUNCTION IF EXISTS postvec.trg_pk_{id}();\n\
-         DELETE FROM postvec.lexical_df WHERE registry_id = {id};\n\
+        "DELETE FROM postvec.lexical_df WHERE registry_id = {id};\n\
          DELETE FROM postvec.lexical_stats WHERE registry_id = {id};",
     ));
     Spi::run(&ddl).unwrap_or_else(|e| error!("postvec: entry teardown failed: {e}"));
@@ -448,24 +458,77 @@ pub(crate) fn teardown_entry_objects(entry: &RegistryEntry, relation_exists: boo
     // user index (possible whenever postvec's own index was never built —
     // e.g. an adopted entry) must never be collateral damage. They live on
     // the entry's vector target — the destination for a recursive entry.
-    for idx in ["fts", "vec"] {
-        drop_owned_index(entry, &format!("postvec_{idx}_{id}"));
+    if !(relation_exists && hand_over_fts_index(entry)) {
+        drop_owned_index(entry, &format!("postvec_fts_{id}"));
     }
+    drop_owned_index(entry, &format!("postvec_vec_{id}"));
 }
 
-/// Drop `schema.name` only when it verifiably is postvec's index for this
-/// entry: it must be an index **on the entry's vector-target table** (the
-/// source in column mode, the destination in recursive mode) and carry the
-/// extension-dependency edge stamped at creation. A same-named object that
-/// fails either check is left intact with a WARNING — teardown never removes
-/// what postvec cannot prove it created (the ownership invariant).
-fn drop_owned_index(entry: &RegistryEntry, name: &str) {
+/// The full-text index serves every entry on the same source column and
+/// configuration. When another live column entry remains, rename this
+/// entry's proven `postvec_fts_<id>` to that entry's name instead of dropping
+/// it (the primary first). The OID keeps its extension edge and partitions.
+/// A taken target name leaves the index to the normal drop.
+fn hand_over_fts_index(entry: &RegistryEntry) -> bool {
+    if entry.is_recursive()
+        || owned_index(entry, &format!("postvec_fts_{}", entry.id)) != Some(true)
+    {
+        return false;
+    }
+    let Some(heir) = Spi::get_one_with_args::<i64>(
+        "SELECT id FROM postvec.registry
+          WHERE table_schema = $1 AND table_name = $2 AND source_column = $3
+            AND id <> $4 AND state <> 'disabled' AND chunking = 'none'
+            AND fts_config = $5::regconfig
+          ORDER BY is_primary DESC, id
+          LIMIT 1",
+        &[
+            entry.table_schema.as_str().into(),
+            entry.table_name.as_str().into(),
+            entry.source_column.as_str().into(),
+            entry.id.into(),
+            entry.fts_config.as_str().into(),
+        ],
+    )
+    .ok()
+    .flatten() else {
+        return false;
+    };
+    let schema = quote_ident(&entry.table_schema);
+    let to = format!("postvec_fts_{heir}");
+    let free = Spi::get_one_with_args::<bool>(
+        "SELECT to_regclass($1) IS NULL",
+        &[format!("{schema}.{}", quote_ident(&to)).into()],
+    )
+    .unwrap()
+    .unwrap_or(false);
+    if !free {
+        return false;
+    }
+    Spi::run(&format!(
+        "ALTER INDEX {schema}.{} RENAME TO {}",
+        quote_ident(&format!("postvec_fts_{}", entry.id)),
+        quote_ident(&to),
+    ))
+    .unwrap_or_else(|e| error!("postvec: handing over the full-text index failed: {e}"));
+    log!(
+        "postvec: the full-text index of registry entry {} is now {to}, kept for entry {heir}",
+        entry.id
+    );
+    true
+}
+
+/// Whether `name` verifiably is postvec's index for this entry: an index on
+/// the entry's vector-target table (the source in column mode, the
+/// destination in recursive mode) carrying the extension-dependency edge
+/// stamped at creation. None when no such relation is an index.
+fn owned_index(entry: &RegistryEntry, name: &str) -> Option<bool> {
     let target_schema = entry
         .destination_schema
         .as_deref()
         .unwrap_or(&entry.table_schema);
     let qualified = format!("{}.{}", quote_ident(target_schema), quote_ident(name));
-    let owned = Spi::get_one_with_args::<bool>(
+    Spi::get_one_with_args::<bool>(
         "SELECT i.indrelid = to_regclass($2)
                 AND EXISTS (
                     SELECT 1 FROM pg_depend d
@@ -484,8 +547,19 @@ fn drop_owned_index(entry: &RegistryEntry, name: &str) {
         ],
     )
     .ok()
-    .flatten();
-    match owned {
+    .flatten()
+}
+
+/// Drop `name` only when [`owned_index`] proves it. A same-named object that
+/// fails the proof is left intact with a WARNING — teardown never removes
+/// what postvec cannot prove it created (the ownership invariant).
+fn drop_owned_index(entry: &RegistryEntry, name: &str) {
+    let target_schema = entry
+        .destination_schema
+        .as_deref()
+        .unwrap_or(&entry.table_schema);
+    let qualified = format!("{}.{}", quote_ident(target_schema), quote_ident(name));
+    match owned_index(entry, name) {
         None => {} // no such index (or not an index at all): nothing to do
         Some(true) => {
             Spi::run(&format!("DROP INDEX {qualified}"))
@@ -786,7 +860,9 @@ fn add_model(
     apply_ddl_lock_timeout();
     let rel = resolve_relation(relation);
     assert_owner(&rel);
-    lock_source(&rel);
+    // Readers and writers keep running while the model is planned (its
+    // dimension may need a network probe); ADD COLUMN escalates as migrate()'s does.
+    lock_source_for_lifecycle(&rel);
     let primary = crate::registry::search_entry(&rel.schema, &rel.table, column_name, None)
         .unwrap_or_else(|| error!("postvec: the source column has no active primary entry"));
     if primary.is_recursive() || primary.trigger_mode == "none" {
@@ -798,8 +874,11 @@ fn add_model(
     if let Some(reason) = primary.missing_dependency(&[]) {
         error!("postvec: invalid primary entry: {reason}");
     }
-    if primary.triggers_missing() {
-        error!("postvec: primary entry is missing its triggers");
+    if primary.triggers_inactive() {
+        error!(
+            "postvec: the primary entry's sync triggers are missing or disabled; \
+             ALTER TABLE ... ENABLE TRIGGER them first"
+        );
     }
     if crate::registry::search_entry(&rel.schema, &rel.table, column_name, Some(model)).is_some() {
         error!("postvec: model {model:?} is already enabled on this source column");
@@ -839,6 +918,12 @@ fn add_model(
     if convert && primary.backfill_mode == "cursor" {
         error!("postvec: wait for primary backfill to finish or use fill => 'embed'");
     }
+    // Resolve the conversion route before any DDL, so a missing converter
+    // changes nothing.
+    let converter = convert.then(|| {
+        let target_space = crate::api::embed::cache_space(model);
+        crate::api::migrate::seed_converter(&primary, target_space.as_deref().unwrap_or(model))
+    });
     Spi::run(&format!(
         "ALTER TABLE {table} ADD COLUMN {} vector({})",
         quote_ident(vector_column),
@@ -862,8 +947,8 @@ fn add_model(
     );
     let entry = RegistryEntry::load(id).expect("challenger just inserted");
     create_triggers(&entry, &primary.trigger_mode);
-    if convert {
-        crate::api::migrate::start_seed(&primary, &entry);
+    if let Some(converter) = converter {
+        crate::api::migrate::start_seed(&primary, &entry, &converter);
     }
     if index_mode == "immediate" {
         ensure_vector_index(&entry);
@@ -896,24 +981,49 @@ fn promote(relation: &str, column_name: &str, model: &str) {
     {
         error!("postvec: finish the target's fill or migration before promotion");
     }
-    let dead_jobs = Spi::get_one_with_args::<i64>(
-        "SELECT count(*) FROM postvec.jobs_dead WHERE registry_id = $1",
-        &[target.id.into()],
-    )
-    .unwrap()
-    .unwrap_or(0);
-    if dead_jobs > 0 {
-        warning!("postvec: target model {model:?} has {dead_jobs} dead jobs");
-    }
     if let Some(reason) = target.missing_dependency(&[]) {
         error!("postvec: invalid target entry: {reason}");
     }
-    if target.triggers_missing() {
-        error!("postvec: target entry is missing its triggers");
+    if target.triggers_inactive() {
+        error!(
+            "postvec: model {model:?}'s sync triggers are missing or disabled, so it is not \
+             kept current; ALTER TABLE ... ENABLE TRIGGER them first"
+        );
+    }
+    let current = crate::registry::search_entry(&rel.schema, &rel.table, column_name, None);
+    if current.as_ref().is_some_and(|c| c.id == target.id) {
+        return;
+    }
+    // Warnings, not refusals: live writes keep a queue, and an index can
+    // follow the switch.
+    let (pending, dead) = Spi::get_two_with_args::<i64, i64>(
+        "SELECT (SELECT count(*) FROM postvec.jobs WHERE registry_id = $1),
+                (SELECT count(*) FROM postvec.jobs_dead WHERE registry_id = $1)",
+        &[target.id.into()],
+    )
+    .unwrap();
+    if pending.unwrap_or(0) > 0 || dead.unwrap_or(0) > 0 {
+        warning!(
+            "postvec: model {model:?} still has {} pending and {} dead jobs; search returns \
+             those rows without a current vector until they are embedded",
+            pending.unwrap_or(0),
+            dead.unwrap_or(0)
+        );
+    }
+    if current.as_ref().is_some_and(ann_index_ready) && !ann_index_ready(&target) {
+        warning!(
+            "postvec: model {model:?} has no usable vector index while the current primary \
+             has one; build it with postvec.create_vector_index_model({rel_lit}, {col_lit}, \
+             {model_lit}) to keep search fast",
+            rel_lit = quote_literal(relation),
+            col_lit = quote_literal(column_name),
+            model_lit = quote_literal(model),
+        );
     }
     Spi::run_with_args(
         "UPDATE postvec.registry SET is_primary = false
-          WHERE table_schema = $1 AND table_name = $2 AND source_column = $3 AND is_primary",
+          WHERE table_schema = $1 AND table_name = $2 AND source_column = $3 AND is_primary
+            AND state <> 'disabled'",
         &[
             rel.schema.as_str().into(),
             rel.table.as_str().into(),
@@ -1028,10 +1138,12 @@ pub(crate) fn plan_entry(
         );
     }
 
-    for prior in crate::registry::source_entries(&rel.schema, &rel.table, column_name)
-        .into_iter()
-        .filter(|r| !challenger && r.state != "disabled")
-    {
+    let priors = if challenger {
+        Vec::new()
+    } else {
+        crate::registry::source_entries(&rel.schema, &rel.table, column_name)
+    };
+    for prior in priors.into_iter().filter(|r| r.state != "disabled") {
         // A same-name table that was dropped and recreated leaves a stale
         // entry whose triggers/columns died with the old table. Quarantine it
         // and proceed; a genuinely live entry still refuses.
@@ -1351,21 +1463,6 @@ pub(crate) fn insert_registry_row(
     chunk_spec: Option<&ChunkingSpec>,
     is_primary: bool,
 ) -> i64 {
-    Spi::run_with_args(
-        "DELETE FROM postvec.registry
-          WHERE table_schema = $1 AND table_name = $2
-            AND source_column = $3 AND state = 'disabled'
-            AND (model = $4 OR ($5 AND is_primary AND chunking = 'none'))",
-        &[
-            plan.rel.schema.as_str().into(),
-            plan.rel.table.as_str().into(),
-            column_name.into(),
-            model.into(),
-            is_primary.into(),
-        ],
-    )
-    .unwrap_or_else(|e| error!("postvec: clearing prior disabled entry failed: {e}"));
-
     if chunk_spec.is_none() {
         let retained_owner = "table_schema = $1 AND table_name = $2 AND vector_column = $3
                               AND chunking = 'none' AND state = 'disabled' AND owns_vector_column";
@@ -1390,6 +1487,29 @@ pub(crate) fn insert_registry_row(
             .unwrap();
         }
     }
+    // Clear disabled rows on this source column that retain nothing: a
+    // column row that does not own an existing column, a chunked row whose
+    // destination is gone. Rows that still prove a retained column or
+    // destination stay, so later cleanup can find them.
+    Spi::run_with_args(
+        "DELETE FROM postvec.registry r
+          WHERE table_schema = $1 AND table_name = $2
+            AND source_column = $3 AND state = 'disabled'
+            AND CASE WHEN chunking = 'recursive'
+                     THEN to_regclass(format('%I.%I', destination_schema, destination_table)) IS NULL
+                     ELSE NOT owns_vector_column OR NOT EXISTS (
+                          SELECT FROM pg_attribute a
+                           WHERE a.attrelid = $4 AND a.attname = r.vector_column
+                             AND a.attnum > 0 AND NOT a.attisdropped)
+                END",
+        &[
+            plan.rel.schema.as_str().into(),
+            plan.rel.table.as_str().into(),
+            column_name.into(),
+            plan.rel.oid.into(),
+        ],
+    )
+    .unwrap_or_else(|e| error!("postvec: clearing prior disabled entry failed: {e}"));
 
     let tbl = format!("{}.{}", plan.rel.schema, plan.rel.table);
     let vec_col = plan.vec_col.clone();
@@ -1890,12 +2010,26 @@ fn existing_entry_id(prior: &RegistryEntry, mut requested: serde_json::Value) ->
     if drift.is_empty() {
         return prior.id;
     }
+    let several = crate::registry::source_entries(
+        &prior.table_schema,
+        &prior.table_name,
+        &prior.source_column,
+    )
+    .iter()
+    .filter(|e| e.state != "disabled")
+    .count()
+        > 1;
     error!(
-        "postvec: {}.{}.{} is already enabled with {}; disable() it first to change them",
+        "postvec: {}.{}.{} is already enabled with {}; {} it first to change them",
         prior.table_schema,
         prior.table_name,
         prior.source_column,
-        drift.join(", ")
+        drift.join(", "),
+        if several {
+            "settle the A/B trial with promote() and disable_model()"
+        } else {
+            "disable()"
+        }
     );
 }
 
@@ -3459,10 +3593,7 @@ fn create_vector_index_impl(relation: &str, column_name: &str, model: Option<&st
     let entry =
         crate::registry::select_source_entry(&rel.schema, &rel.table, column_name, model, false)
             .unwrap_or_else(|| {
-                error!(
-                    "postvec: {}.{}.{column_name} is not enabled",
-                    rel.schema, rel.table
-                )
+                crate::registry::not_enabled(&rel.schema, &rel.table, column_name, model)
             });
     ensure_vector_index(&entry);
     log!(
@@ -3480,6 +3611,70 @@ fn create_vector_index_impl(relation: &str, column_name: &str, model: Option<&st
 /// authorizes against the destination's owner and performs only queue
 /// purge, state change and, with the flag, the proven destination
 /// teardown.
+/// The exact comment that proves a retained column is the one postvec
+/// created for `entry`. Comments survive dump/restore and die with the
+/// column, so an application column that later reuses the name never has it.
+fn retained_column_marker(entry: &RegistryEntry) -> String {
+    format!(
+        "postvec: retained vector column of registry entry {} (model {}). Automatic cleanup \
+         requires this exact comment.",
+        entry.id, entry.model
+    )
+}
+
+/// The retained column's comment, `Some(None)` for none, `None` when the
+/// column does not exist.
+fn retained_column_comment(entry: &RegistryEntry) -> Option<Option<String>> {
+    Spi::connect(|c| {
+        c.select(
+            "SELECT pg_catalog.col_description(a.attrelid, a.attnum)
+               FROM pg_attribute a
+              WHERE a.attrelid = to_regclass($1) AND a.attname = $2
+                AND a.attnum > 0 AND NOT a.attisdropped",
+            None,
+            &[
+                entry.qualified_table().as_str().into(),
+                entry.vector_column.as_str().into(),
+            ],
+        )
+        .unwrap()
+        .next()
+        .map(|r| r.get::<String>(1).unwrap())
+    })
+}
+
+/// Stamp the ownership comment on an owned column as it is retained. A
+/// column that already carries another comment keeps it and is left to a
+/// manual drop.
+fn mark_retained_column(entry: &RegistryEntry) {
+    match retained_column_comment(entry) {
+        Some(None) => Spi::run(&format!(
+            "COMMENT ON COLUMN {}.{} IS {}",
+            entry.qualified_table(),
+            quote_ident(&entry.vector_column),
+            crate::registry::quote_literal_estring(&retained_column_marker(entry)),
+        ))
+        .unwrap_or_else(|e| error!("postvec: marking the retained column failed: {e}")),
+        Some(Some(_)) => warning!(
+            "postvec: {} on {} keeps its own comment, so a later drop_column cannot prove \
+             ownership; drop it yourself when you no longer need it",
+            entry.vector_column,
+            entry.qualified_table(),
+        ),
+        None => {}
+    }
+}
+
+/// Whether a retained (already disabled) owned column exists without the
+/// exact marker: an application column reusing the name, a column retained
+/// before 0.7.0, or one whose comment was changed. A live entry's column is
+/// the one it maintains and needs no marker.
+fn retained_column_unproven(entry: &RegistryEntry) -> bool {
+    entry.state == "disabled"
+        && matches!(retained_column_comment(entry),
+            Some(c) if c.as_deref() != Some(retained_column_marker(entry).as_str()))
+}
+
 fn disable_orphaned_entry(relation: &str, column_name: &str, drop_destination: bool) {
     let (schema_pat, table_pat) = match relation.rsplit_once('.') {
         Some((s, t)) => (Some(s.to_string()), t.to_string()),
@@ -3488,9 +3683,9 @@ fn disable_orphaned_entry(relation: &str, column_name: &str, drop_destination: b
     let entry: Option<RegistryEntry> = Spi::connect(|c| {
         let t = c
             .select(
-                "SELECT table_schema, table_name FROM postvec.registry
+                "SELECT id FROM postvec.registry
                   WHERE table_name = $1 AND ($2::text IS NULL OR table_schema = $2)
-                    AND source_column = $3",
+                    AND source_column = $3 AND chunking = 'recursive'",
                 None,
                 &[
                     table_pat.as_str().into(),
@@ -3499,29 +3694,24 @@ fn disable_orphaned_entry(relation: &str, column_name: &str, drop_destination: b
                 ],
             )
             .ok()?;
-        let names: Vec<(String, String)> = t
+        let ids: Vec<i64> = t
             .into_iter()
-            .map(|r| {
-                (
-                    r.get::<String>(1).unwrap().unwrap(),
-                    r.get::<String>(2).unwrap().unwrap(),
-                )
-            })
+            .map(|r| r.get::<i64>(1).unwrap().unwrap())
             .collect();
-        match names.as_slice() {
-            [(s, t)] => RegistryEntry::load_any(s, t, column_name),
-            _ => None,
+        if ids.len() > 1 {
+            error!(
+                "postvec: {relation:?} no longer exists and has {} chunked registry entries \
+                 (ids {ids:?}); remove the destination you no longer need by hand",
+                ids.len()
+            );
         }
+        ids.first().and_then(|id| RegistryEntry::load(*id))
     });
+    // Only chunked entries keep anything (a destination) once the source
+    // is gone; column entries need no further teardown.
     let Some(entry) = entry else {
         error!("postvec: relation {relation:?} does not exist");
     };
-    if !entry.is_recursive() {
-        error!(
-            "postvec: relation {relation:?} does not exist (its registry entry needs no \
-             further teardown; re-enable on a new table clears it)"
-        );
-    }
     // Authorization: the destination's owner (the source owner at enable
     // time) or a superuser.
     let owner_ok = Spi::get_one_with_args::<bool>(
@@ -3628,10 +3818,7 @@ fn disable_impl(
     let entry =
         crate::registry::select_source_entry(&rel.schema, &rel.table, column_name, model, true)
             .unwrap_or_else(|| {
-                error!(
-                    "postvec: {}.{}.{column_name} is not enabled",
-                    rel.schema, rel.table
-                )
+                crate::registry::not_enabled(&rel.schema, &rel.table, column_name, model)
             });
     if entry.state == "migrating" {
         error!(
@@ -3678,6 +3865,16 @@ fn disable_impl(
             qvec = quote_ident(&entry.vector_column),
         );
     }
+    if drop_column && retained_column_unproven(&entry) {
+        error!(
+            "postvec: {vec:?} on {tbl} is retained without postvec's exact ownership comment, \
+             so postvec cannot prove it is the column it created — it will not be dropped. \
+             Run ALTER TABLE {tbl} DROP COLUMN {qvec}; yourself if that is what you mean",
+            vec = entry.vector_column,
+            tbl = entry.qualified_table(),
+            qvec = quote_ident(&entry.vector_column),
+        );
+    }
     // Destructive destination teardown requires the positive ownership proof,
     // taken UNDER the source → destination → view ACCESS EXCLUSIVE locks —
     // BEFORE any other effect, so a refusal leaves a still-enabled entry
@@ -3703,18 +3900,24 @@ fn disable_impl(
         &[id.into()],
     )
     .unwrap();
-    Spi::run_with_args(
-        "UPDATE postvec.registry SET state = 'disabled' WHERE id = $1",
-        &[id.into()],
-    )
-    .unwrap();
-
     if drop_column {
         Spi::run(&format!(
             "ALTER TABLE {qtable} DROP COLUMN IF EXISTS {vec}",
             vec = quote_ident(&entry.vector_column),
         ))
         .unwrap_or_else(|e| error!("postvec: DROP COLUMN failed: {e}"));
+        // The ownership claim goes with the column, so a later call can
+        // never drop an application column that reuses the name.
+        Spi::run_with_args("DELETE FROM postvec.registry WHERE id = $1", &[id.into()]).unwrap();
+    } else {
+        Spi::run_with_args(
+            "UPDATE postvec.registry SET state = 'disabled' WHERE id = $1",
+            &[id.into()],
+        )
+        .unwrap();
+        if entry.state != "disabled" && entry.owns_vector_column && !entry.is_recursive() {
+            mark_retained_column(&entry);
+        }
     }
     if drop_destination {
         drop_destination_objects(&entry);
@@ -3786,6 +3989,7 @@ fn uninstall(drop_columns: default!(bool, false), drop_destinations: default!(bo
                 None
             };
         teardown_entry_objects(&entry, rel_exists);
+        let mut dropped_owned = false;
         Spi::run_with_args(
             "DELETE FROM postvec.jobs WHERE registry_id = $1",
             &[id.into()],
@@ -3848,15 +4052,24 @@ fn uninstall(drop_columns: default!(bool, false), drop_destinations: default!(bo
                 );
             }
         } else if drop_columns && rel_exists {
-            let mut cols = if entry.owns_vector_column {
-                vec![entry.vector_column.clone()]
-            } else {
+            let mut cols = if !entry.owns_vector_column {
                 log!(
                     "postvec: keeping adopted column {} on {} (postvec did not create it)",
                     entry.vector_column,
                     entry.qualified_table()
                 );
                 vec![]
+            } else if retained_column_unproven(&entry) {
+                warning!(
+                    "postvec: uninstall keeps {} on {}: it is retained without postvec's exact \
+                     ownership comment, so postvec cannot prove it created it",
+                    entry.vector_column,
+                    entry.qualified_table(),
+                );
+                vec![]
+            } else {
+                dropped_owned = true;
+                vec![entry.vector_column.clone()]
             };
             cols.extend(scratch_cols);
             cols.sort();
@@ -3871,11 +4084,23 @@ fn uninstall(drop_columns: default!(bool, false), drop_destinations: default!(bo
             }
         }
 
-        Spi::run_with_args(
-            "UPDATE postvec.registry SET state = 'disabled' WHERE id = $1",
-            &[id.into()],
-        )
-        .unwrap_or_else(|e| error!("postvec: uninstall registry update failed: {e}"));
+        if dropped_owned {
+            Spi::run_with_args("DELETE FROM postvec.registry WHERE id = $1", &[id.into()])
+                .unwrap_or_else(|e| error!("postvec: uninstall registry delete failed: {e}"));
+        } else {
+            Spi::run_with_args(
+                "UPDATE postvec.registry SET state = 'disabled' WHERE id = $1",
+                &[id.into()],
+            )
+            .unwrap_or_else(|e| error!("postvec: uninstall registry update failed: {e}"));
+            if rel_exists
+                && entry.state != "disabled"
+                && entry.owns_vector_column
+                && !entry.is_recursive()
+            {
+                mark_retained_column(&entry);
+            }
+        }
         cleaned += 1;
     }
     cleaned
@@ -3980,9 +4205,7 @@ fn retry_dead_impl(
     }
 
     let entry = crate::registry::select_source_entry(&schema, &table, column_name, model, true)
-        .unwrap_or_else(|| {
-            error!("postvec: {schema}.{table}.{column_name} is not enabled");
-        });
+        .unwrap_or_else(|| crate::registry::not_enabled(&schema, &table, column_name, model));
     if entry.state != "active" {
         error!(
             "postvec: {schema}.{table}.{column_name} is in state {:?}; only active entries \
@@ -6618,10 +6841,9 @@ mod tests {
             "drop_columns removes the shadow column"
         );
         assert_eq!(
-            Spi::get_one::<String>("SELECT state FROM postvec.registry")
-                .unwrap()
-                .as_deref(),
-            Some("disabled")
+            Spi::get_one::<i64>("SELECT count(*) FROM postvec.registry").unwrap(),
+            Some(0),
+            "the ownership claim goes with the dropped column"
         );
     }
 
