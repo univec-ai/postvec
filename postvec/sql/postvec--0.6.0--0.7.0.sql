@@ -174,9 +174,13 @@ END $$;
 
 -- Releases up to 0.6.0 read cursor-fill chunks in the key's text order, so an
 -- unfinished column-mode fill on an integer, numeric or date key may have
--- passed rows it never queued. Restart its walk: rows that already have a
--- vector are filtered, so only the fill the operator asked for runs. Finished
--- fills and chunked entries are left to the documented manual repair.
-UPDATE postvec.registry
+-- passed rows it never queued. Restart the walk of synced fills only: rows
+-- that already have a vector are filtered, so only the fill the operator
+-- asked for runs. Observed entries, entries with dead-lettered jobs (a walk
+-- would retry them without retry_dead()), finished fills and chunked entries
+-- are left to the documented manual repair.
+UPDATE postvec.registry r
    SET backfill_watermark = NULL
- WHERE backfill_mode = 'cursor' AND chunking = 'none' AND backfill_watermark IS NOT NULL;
+ WHERE r.backfill_mode = 'cursor' AND r.chunking = 'none' AND r.trigger_mode <> 'none'
+   AND r.backfill_watermark IS NOT NULL
+   AND NOT EXISTS (SELECT FROM postvec.jobs_dead d WHERE d.registry_id = r.id);

@@ -1215,7 +1215,7 @@ fn summarize(facts: &[DatabaseFacts], drop_columns: bool, drop_destinations: boo
                     entry.vector_column,
                     entry.state,
                     if drop_columns {
-                        " — WILL BE DROPPED (unless adopted, or retained without postvec's ownership comment)"
+                        " — DROPPED only if it carries postvec's ownership comment (never an adopted column)"
                     } else {
                         " — kept"
                     }
@@ -1393,7 +1393,7 @@ postvec.http_endpoints = 'https://192.0.2.2:22222'
         assert!(keeping.contains("marked aborted"));
 
         let dropping = summarize(&[facts("univec", true)], true, true).join("\n");
-        assert!(dropping.contains("WILL BE DROPPED"));
+        assert!(dropping.contains("DROPPED only if it carries postvec's ownership comment"));
     }
 
     /// A chunked entry names its destination table, and says whether the

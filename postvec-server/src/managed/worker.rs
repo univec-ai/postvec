@@ -6,7 +6,7 @@ use postvec_core::{
     client::{EmbedRoute, ErrorClass, PvError, RavennaCode},
     registry::{
         chunk_format_expr, chunk_format_len_expr, format_expr, format_len_expr, quote_ident,
-        serialize_vector, RegistryEntry,
+        serialize_vector, RegistryEntry, PK_BTREE_OPERATOR_SQL,
     },
 };
 use sqlx::{Connection, Executor, PgConnection, Row};
@@ -154,15 +154,38 @@ pub(super) async fn routing(conn: &mut PgConnection, e: &RegistryEntry) -> Resul
     })
 }
 
-/// Index-friendly match of one source row by its text-rendered key.
-pub(super) fn pk_pred(e: &RegistryEntry, alias: &str, param: &str) -> String {
+/// The key type's own btree operator (`strategy` 3 equal, 5 greater), the
+/// one its index and ORDER BY use; the plain `=` or `>` for composite keys and
+/// `pg_catalog` operators.
+pub(super) async fn key_operator(
+    conn: &mut PgConnection,
+    e: &RegistryEntry,
+    strategy: i16,
+) -> Result<String> {
+    let plain = if strategy == 5 { ">" } else { "=" };
+    if e.is_composite_pk() {
+        return Ok(plain.into());
+    }
+    let op: Option<String> = sqlx::query_scalar(PK_BTREE_OPERATOR_SQL)
+        .bind(e.qualified_table())
+        .bind(&e.pk_columns[0])
+        .bind(strategy)
+        .fetch_optional(conn)
+        .await?;
+    Ok(op.unwrap_or_else(|| plain.into()))
+}
+
+/// Index-friendly match of one source row by its text-rendered key, with the
+/// key type's own `eq` ([`key_operator`]).
+pub(super) fn pk_pred(e: &RegistryEntry, alias: &str, param: &str, eq: &str) -> String {
     if e.is_composite_pk() {
         format!("{}={param}", e.pk_text_expr(alias))
     } else {
         let prefix = if alias.is_empty() { "" } else { "." };
         format!(
-            "{alias}{prefix}{}=(CASE WHEN pg_input_is_valid({param},{}) THEN {param} END)::{}",
+            "{alias}{prefix}{} {} (CASE WHEN pg_input_is_valid({param},{}) THEN {param} END)::{}",
             quote_ident(&e.pk_columns[0]),
+            eq,
             postvec_core::registry::quote_literal_estring(&e.pk_types[0]),
             e.pk_types[0]
         )
@@ -171,7 +194,7 @@ pub(super) fn pk_pred(e: &RegistryEntry, alias: &str, param: &str) -> String {
 
 /// FROM clause, text key, document expression and its length, plus the
 /// predicate matching one job's key.
-pub(super) fn source(e: &RegistryEntry) -> (String, String, String, String, String) {
+pub(super) fn source(e: &RegistryEntry, eq: &str) -> (String, String, String, String, String) {
     if e.is_recursive() {
         (
             format!(
@@ -191,7 +214,7 @@ pub(super) fn source(e: &RegistryEntry) -> (String, String, String, String, Stri
             e.pk_text_expr("s"),
             format_expr(e, "s"),
             format_len_expr(e, "s"),
-            pk_pred(e, "s", "$1"),
+            pk_pred(e, "s", "$1", eq),
         )
     }
 }
@@ -240,7 +263,8 @@ pub(super) async fn step(
     };
     let expected = routing(&mut tx, &e).await?;
     let rows = sqlx::query("UPDATE postvec.jobs SET claimed_at=clock_timestamp(),attempts=attempts+1 WHERE id IN (SELECT id FROM postvec.jobs WHERE registry_id=$1 AND op='embed' AND claimed_at IS NULL AND not_before<=now() ORDER BY not_before,id LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING id,pk_value,chunk_id") .bind(id).bind(db.batch_size).fetch_all(&mut *tx).await?;
-    let (from, _, expr, len, pred) = source(&e);
+    let eq = key_operator(&mut tx, &e, 3).await?;
+    let (from, _, expr, len, pred) = source(&e, &eq);
     let version = if e.is_recursive() {
         "c.xmin::text || ':' || s.xmin::text"
     } else {
@@ -344,6 +368,7 @@ async fn write_back(
         || fresh.format != e.format
         || fresh.qualified_vector_table() != e.qualified_vector_table();
     let vector_type = vector_type(&mut tx).await?;
+    let eq = key_operator(&mut tx, e, 3).await?;
     let (table, key, version_pred) = if e.is_recursive() {
         (
             e.qualified_vector_table(),
@@ -351,13 +376,13 @@ async fn write_back(
             format!(
                 "xmin::text || ':' || (SELECT s.xmin::text FROM {} s WHERE {})",
                 e.qualified_table(),
-                pk_pred(e, "s", "$3")
+                pk_pred(e, "s", "$3", &eq)
             ),
         )
     } else {
         (
             e.qualified_table(),
-            pk_pred(e, "", "$2"),
+            pk_pred(e, "", "$2", &eq),
             "xmin::text".into(),
         )
     };

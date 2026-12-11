@@ -119,23 +119,28 @@ impl RegistryEntry {
             format!("{alias}.")
         }
     }
-    pub fn pk_any_clause(&self, alias: &str, param: &str) -> String {
+    /// The key match against an array of text keys; `eq` is the `=` of a
+    /// single-column key's type, so a caller can name the type's own.
+    pub fn pk_any_clause(&self, alias: &str, param: &str, eq: &str) -> String {
         if self.is_composite_pk() {
             format!("{} = ANY({param})", self.pk_text_expr(alias))
         } else {
             format!(
-                "{}{} = ANY({param}::{}[])",
+                "{}{} {eq} ANY({param}::{}[])",
                 Self::alias_prefix(alias),
                 quote_ident(&self.pk_columns[0]),
                 self.pk_types[0],
             )
         }
     }
+    /// The join to a staging column of text keys, `eq` as in
+    /// [`Self::pk_any_clause`].
     pub fn pk_staging_join_clause(
         &self,
         alias: &str,
         staging_alias: &str,
         staging_col: &str,
+        eq: &str,
     ) -> String {
         if self.is_composite_pk() {
             format!(
@@ -145,7 +150,7 @@ impl RegistryEntry {
             )
         } else {
             format!(
-                "{}{} = {staging_alias}.{}::{}",
+                "{}{} {eq} {staging_alias}.{}::{}",
                 Self::alias_prefix(alias),
                 quote_ident(&self.pk_columns[0]),
                 quote_ident(staging_col),
@@ -165,12 +170,9 @@ impl RegistryEntry {
             format!("{prefix}{}", quote_ident(&self.pk_columns[0]))
         }
     }
-    pub fn pk_watermark_clause(&self, alias: &str, watermark: &str) -> String {
-        self.pk_watermark_clause_op(alias, watermark, ">")
-    }
-    /// The watermark with an explicit `>` operator for a single-column key,
-    /// so a caller can name the key type's own ordering operator.
-    pub fn pk_watermark_clause_op(&self, alias: &str, watermark: &str, gt: &str) -> String {
+    /// The cursor watermark; `gt` is the `>` of a single-column key's type,
+    /// so a caller can name the type's own ordering operator.
+    pub fn pk_watermark_clause(&self, alias: &str, watermark: &str, gt: &str) -> String {
         if self.is_composite_pk() {
             format!(
                 " AND {} > {} COLLATE \"C\"",
@@ -220,9 +222,33 @@ impl RegistryEntry {
         }
     }
 }
-/// Always-quote an identifier (equivalent to `quote_ident`, but unconditional):
-/// wrap in double quotes and double any embedded quote. Safe to apply to
-/// identifiers that would not otherwise need quoting.
+
+/// The schema-qualified btree operator (`$3`: 3 equal, 5 greater) that
+/// orders key column `$2` of table `$1`: the default opclass of the type its
+/// domain chain ends in. No row for a `pg_catalog` operator. Unqualified, an
+/// off-path type's `>` can resolve through a text cast and skip rows.
+pub const PK_BTREE_OPERATOR_SQL: &str = "
+WITH RECURSIVE ty AS (
+    SELECT t.oid, t.typtype, t.typbasetype
+      FROM pg_catalog.pg_attribute a
+      JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+     WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = $2
+       AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT t.oid, t.typtype, t.typbasetype
+      FROM pg_catalog.pg_type t JOIN ty ON t.oid = ty.typbasetype
+     WHERE ty.typtype = 'd'
+)
+SELECT pg_catalog.format('OPERATOR(%I.%s)', n.nspname, o.oprname)
+  FROM ty
+  JOIN pg_catalog.pg_opclass c ON c.opcdefault AND c.opcintype = ty.oid
+  JOIN pg_catalog.pg_am am ON am.oid = c.opcmethod AND am.amname = 'btree'
+  JOIN pg_catalog.pg_amop ao ON ao.amopfamily = c.opcfamily AND ao.amopstrategy = $3
+       AND ao.amoplefttype = c.opcintype AND ao.amoprighttype = c.opcintype
+  JOIN pg_catalog.pg_operator o ON o.oid = ao.amopopr
+  JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+ WHERE ty.typtype <> 'd' AND n.nspname <> 'pg_catalog'";
+
 /// Settings under which primary keys are rendered to text and parsed back.
 /// Keys are queued by the writing session and matched by the worker, so
 /// both sides pin these; a date queued under `DateStyle = 'SQL, DMY'` would
@@ -242,6 +268,8 @@ pub fn key_settings_clause() -> String {
         .join(" ")
 }
 
+/// Always-quote an identifier: wrap in double quotes and double any embedded
+/// quote.
 pub fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -816,14 +844,17 @@ mod tests {
         assert!(!e.is_composite_pk());
         assert_eq!(e.pk_text_expr(""), "\"id\"::text");
         assert_eq!(e.pk_text_expr("t"), "t.\"id\"::text");
-        assert_eq!(e.pk_any_clause("t", "$1"), "t.\"id\" = ANY($1::bigint[])");
         assert_eq!(
-            e.pk_staging_join_clause("t", "d", "pk"),
+            e.pk_any_clause("t", "$1", "="),
+            "t.\"id\" = ANY($1::bigint[])"
+        );
+        assert_eq!(
+            e.pk_staging_join_clause("t", "d", "pk", "="),
             "t.\"id\" = d.\"pk\"::bigint"
         );
         assert_eq!(e.pk_order_expr("t"), "t.\"id\"");
         assert_eq!(
-            e.pk_watermark_clause("t", "42"),
+            e.pk_watermark_clause("t", "42", ">"),
             " AND t.\"id\" > '42'::bigint"
         );
     }
@@ -933,16 +964,16 @@ mod tests {
         assert!(e.is_composite_pk());
         assert_eq!(e.pk_text_expr("n"), "ROW(n.\"a\", n.\"b\")::text");
         assert_eq!(
-            e.pk_any_clause("t", "$1"),
+            e.pk_any_clause("t", "$1", "="),
             "ROW(t.\"a\", t.\"b\")::text = ANY($1)"
         );
         assert_eq!(
-            e.pk_staging_join_clause("t", "d", "pk"),
+            e.pk_staging_join_clause("t", "d", "pk", "="),
             "ROW(t.\"a\", t.\"b\")::text = d.\"pk\""
         );
         assert_eq!(e.pk_order_expr(""), "ROW(\"a\", \"b\")::text COLLATE \"C\"");
         assert_eq!(
-            e.pk_watermark_clause("", "(1,x)"),
+            e.pk_watermark_clause("", "(1,x)", ">"),
             " AND ROW(\"a\", \"b\")::text COLLATE \"C\" > '(1,x)' COLLATE \"C\""
         );
     }

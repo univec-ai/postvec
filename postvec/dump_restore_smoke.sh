@@ -238,6 +238,13 @@ SELECT postvec.add_model('trial_docs','body','d','body_d',fill=>'embed');
 SELECT postvec.disable_model('trial_docs','body','d');
 ALTER TABLE trial_docs DROP COLUMN body_d;
 ALTER TABLE trial_docs ADD COLUMN body_d vector(3);
+-- An adopted source with a migration awaiting finalize: both columns carry
+-- the migration's proof comments across the dump.
+CREATE TABLE swap_docs (id bigint PRIMARY KEY, body text, emb vector(3), app vector(3));
+INSERT INTO swap_docs VALUES (7, 'seven', '[1,0,0]', '[0,0,1]');
+SELECT postvec.adopt('swap_docs','body','emb','c',backfill=>'none');
+SELECT postvec.migrate('swap_docs','body','d',strategy=>'reembed');
+UPDATE postvec.migrations SET state = 'awaiting_finalize' WHERE new_model = 'd';
 SQL
 "$BIN/pg_dump" -d ab_src -f "$WORK/ab.sql"
 "$BIN/createdb" ab_dst
@@ -275,6 +282,23 @@ BEGIN
     EXCEPTION WHEN OTHERS THEN
         IF SQLERRM NOT LIKE '%cannot prove%' THEN RAISE; END IF;
     END;
+END $$;
+DO $$
+DECLARE mid bigint := (SELECT id FROM postvec.migrations WHERE new_model = 'd');
+BEGIN
+    BEGIN
+        ALTER TABLE swap_docs RENAME COLUMN emb TO genuine;
+        ALTER TABLE swap_docs RENAME COLUMN app TO emb;
+        PERFORM postvec.migration_finalize(mid);
+        RAISE EXCEPTION 'finalize dropped an application column that took the source name';
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM NOT LIKE '%cannot prove%' THEN RAISE; END IF;
+    END;
+    PERFORM postvec.migration_finalize(mid);
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'swap_docs'::regclass
+                    AND attname = 'app' AND NOT attisdropped) THEN
+        RAISE EXCEPTION 'finalize dropped the application column';
+    END IF;
 END $$;
 SQL
 echo "== postvec A/B dump/restore smoke passed =="

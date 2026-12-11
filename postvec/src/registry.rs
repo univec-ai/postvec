@@ -759,37 +759,51 @@ impl RegistryEntryDb for RegistryEntry {
     }
 }
 
-/// The schema-qualified default btree operator (strategy 3 is `=`, 5 is `>`)
-/// of a single-column key type that lives outside `pg_catalog`. Unqualified,
-/// such an operator can resolve through an implicit text cast when its schema
-/// is off the worker's search path (citext in `extensions`), while ORDER BY
-/// always uses the opclass, so a watermark would skip rows. None for built-in
-/// types, composite keys and types without a default btree opclass.
+/// The key type's own btree operator ([`PK_BTREE_OPERATOR_SQL`]); None for
+/// composite keys and keys ordered by a `pg_catalog` operator.
 pub(crate) fn pk_btree_operator(entry: &RegistryEntry, strategy: i16) -> Option<String> {
     if entry.is_composite_pk() {
         return None;
     }
+    column_btree_operator(&entry.qualified_table(), &entry.pk_columns[0], strategy)
+}
+
+/// The btree operator of one key column's own type, as [`pk_btree_operator`].
+pub(crate) fn column_btree_operator(qtable: &str, column: &str, strategy: i16) -> Option<String> {
     Spi::get_one_with_args::<String>(
-        "SELECT format('OPERATOR(%I.%s)', n.nspname, o.oprname)
-           FROM pg_type ty
-           JOIN pg_opclass c ON c.opcdefault
-                AND c.opcintype = CASE ty.typtype WHEN 'd' THEN ty.typbasetype ELSE ty.oid END
-           JOIN pg_am a ON a.oid = c.opcmethod AND a.amname = 'btree'
-           JOIN pg_amop ao ON ao.amopfamily = c.opcfamily AND ao.amopstrategy = $2
-                AND ao.amoplefttype = c.opcintype AND ao.amoprighttype = c.opcintype
-           JOIN pg_operator o ON o.oid = ao.amopopr
-           JOIN pg_namespace n ON n.oid = o.oprnamespace
-          WHERE ty.oid = pg_catalog.to_regtype($1) AND n.nspname <> 'pg_catalog'",
-        &[entry.pk_types[0].as_str().into(), strategy.into()],
+        postvec_core::registry::PK_BTREE_OPERATOR_SQL,
+        &[qtable.into(), column.into(), strategy.into()],
     )
     .ok()
     .flatten()
 }
 
+/// The key match against an array of text keys, with the key type's own `=`.
+pub(crate) fn pk_any_clause(entry: &RegistryEntry, alias: &str, param: &str) -> String {
+    let eq = pk_btree_operator(entry, 3);
+    entry.pk_any_clause(alias, param, eq.as_deref().unwrap_or("="))
+}
+
+/// The join to a staging table of text keys, with the key type's own `=`.
+pub(crate) fn pk_staging_join_clause(
+    entry: &RegistryEntry,
+    alias: &str,
+    staging_alias: &str,
+    staging_col: &str,
+) -> String {
+    let eq = pk_btree_operator(entry, 3);
+    entry.pk_staging_join_clause(
+        alias,
+        staging_alias,
+        staging_col,
+        eq.as_deref().unwrap_or("="),
+    )
+}
+
 /// The cursor watermark, compared with the key type's own ordering operator.
 pub(crate) fn pk_watermark_clause(entry: &RegistryEntry, alias: &str, watermark: &str) -> String {
     let gt = pk_btree_operator(entry, 5);
-    entry.pk_watermark_clause_op(alias, watermark, gt.as_deref().unwrap_or(">"))
+    entry.pk_watermark_clause(alias, watermark, gt.as_deref().unwrap_or(">"))
 }
 
 pub(crate) fn check_legacy_execute(signature: &str) {

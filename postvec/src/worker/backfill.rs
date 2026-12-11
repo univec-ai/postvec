@@ -182,8 +182,6 @@ fn step_inner(recursive_only: bool) -> i64 {
 #[pgrx::pg_schema]
 mod tests {
     use super::*;
-    use crate::jobs::mock::MockClient;
-    use crate::jobs::{apply_group, claim_and_read, embed_with_bisection, split_items};
 
     fn seed_docs(rows: i32) -> i64 {
         Spi::run_with_args(
@@ -208,21 +206,7 @@ mod tests {
 
     /// Drain whatever is currently pending through the mock pipeline.
     fn drain_queue() {
-        let client = MockClient::new(3);
-        loop {
-            let groups = claim_and_read(64, 300.0);
-            if groups.is_empty() {
-                return;
-            }
-            for g in groups {
-                let routing = g.routing.clone();
-                let (nj, ej) = split_items(g.items);
-                let texts: Vec<String> = ej.iter().map(|(_, _, _, _, t)| t.clone()).collect();
-                let outcomes =
-                    embed_with_bisection(&client, "m", &Default::default(), 1000, &texts);
-                apply_group(g.entry.id, &routing, &nj, &ej, &outcomes, 5, 5000);
-            }
-        }
+        crate::jobs::mock::drain(3)
     }
 
     #[pg_test]
@@ -287,28 +271,54 @@ mod tests {
     }
 
     /// A key type whose operators live off the worker's search path (citext
-    /// in its own schema) is compared with its own ordering operator, the one
-    /// ORDER BY uses, not text's through the implicit cast.
+    /// in its own schema, bare or under one or two domains) is compared with
+    /// its own ordering operator, the one ORDER BY uses, not text's through
+    /// the implicit cast. An off-path enum orders by declaration. Job lookups
+    /// use the type's own `=`: an ltree key has no text cast, and a citext key
+    /// respelled `a` to `A` (value-equal, so no new job) still names its row.
     #[pg_test]
     fn cursor_backfill_orders_off_path_key_types_by_their_own_operator() {
         Spi::run(
-            "CREATE SCHEMA cx;
-             CREATE EXTENSION citext SCHEMA cx;
-             INSERT INTO postvec.models (name, model_type, target_model, target_dim, raw)
+            "INSERT INTO postvec.models (name, model_type, target_model, target_dim, raw)
              VALUES ('m','embed','m',3,'{}'::jsonb) ON CONFLICT (name) DO NOTHING;
+             CREATE SCHEMA cx;
+             CREATE EXTENSION citext SCHEMA cx;
+             CREATE EXTENSION ltree SCHEMA cx;
+             CREATE DOMAIN cx.d1 AS cx.citext;
+             CREATE DOMAIN cx.d2 AS cx.d1;
+             CREATE TYPE cx.mood AS ENUM ('z','b','y','a','x','c','w','d');
              CREATE TABLE ck (id cx.citext COLLATE \"C\" PRIMARY KEY, body text);
-             INSERT INTO ck VALUES ('A','a'), ('b','b'), ('C','c'), ('d','d');
-             SELECT postvec.enable('ck','body','m', backfill_mode => 'cursor');
+             CREATE TABLE d1k (id cx.d1 COLLATE \"C\" PRIMARY KEY, body text);
+             CREATE TABLE d2k (id cx.d2 COLLATE \"C\" PRIMARY KEY, body text);
+             CREATE TABLE ek (id cx.mood PRIMARY KEY, body text);
+             CREATE TABLE lk (id cx.ltree PRIMARY KEY, body text);
+             CREATE TABLE rk (id cx.citext PRIMARY KEY, body text);
+             INSERT INTO ck SELECT k, k FROM unnest('{A,b,C,d,E,f,G,h}'::text[]) k;
+             INSERT INTO d1k SELECT id, body FROM ck;
+             INSERT INTO d2k SELECT id, body FROM ck;
+             INSERT INTO ek SELECT k::cx.mood, k FROM unnest('{z,b,y,a,x,c,w,d}'::text[]) k;
+             INSERT INTO lk SELECT ('top.' || k)::cx.ltree, k FROM unnest('{a,b,c,d,e}'::text[]) k;
+             SELECT postvec.enable(t, 'body', 'm', backfill_mode => 'cursor')
+               FROM unnest('{ck,d1k,d2k,ek,lk}'::text[]) t;
+             SET LOCAL search_path TO public, cx;
+             SELECT postvec.enable('rk', 'body', 'm', backfill => false);
+             INSERT INTO rk VALUES ('a', 'first');
+             UPDATE rk SET id = 'A';
              SET LOCAL search_path TO public",
         )
         .unwrap();
         feed_until_done(2);
         Spi::run("RESET search_path").unwrap();
-        assert_eq!(
-            Spi::get_one::<i64>("SELECT count(*) FROM ck WHERE body_semantic IS NULL").unwrap(),
-            Some(0),
-            "every key was fed"
-        );
+        for table in ["ck", "d1k", "d2k", "ek", "lk", "rk"] {
+            assert_eq!(
+                Spi::get_one::<i64>(&format!(
+                    "SELECT count(*) FROM {table} WHERE body_semantic IS NULL"
+                ))
+                .unwrap(),
+                Some(0),
+                "every {table} key was fed"
+            );
+        }
     }
 
     /// Trigger traffic below a chunk does not stop the cursor.

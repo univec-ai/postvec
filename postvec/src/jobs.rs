@@ -407,7 +407,7 @@ fn read_sources(
           ORDER BY d.ord",
         len_expr = crate::registry::format_len_expr(entry, "t"),
         tbl = entry.qualified_table(),
-        join = entry.pk_staging_join_clause("t", "d", "pk"),
+        join = crate::registry::pk_staging_join_clause(entry, "t", "d", "pk"),
     );
     let lens: Vec<(String, Option<i64>)> = Spi::connect(|client| {
         let table = client
@@ -469,7 +469,7 @@ fn read_sources(
             len_expr = crate::registry::format_len_expr(entry, "t"),
             expr = crate::registry::format_expr(entry, "t"),
             tbl = entry.qualified_table(),
-            join = entry.pk_staging_join_clause("t", "d", "pk"),
+            join = crate::registry::pk_staging_join_clause(entry, "t", "d", "pk"),
         );
         Spi::connect(|client| {
             let table = client
@@ -1153,7 +1153,7 @@ pub fn apply_group(
             "UPDATE {tbl} SET {sets} WHERE {predicate}",
             tbl = entry.qualified_table(),
             sets = sets.join(", "),
-            predicate = entry.pk_any_clause("", "$1"),
+            predicate = crate::registry::pk_any_clause(&entry, "", "$1"),
         );
         Spi::connect_mut(|c| {
             c.update(q.as_str(), None, &[null_pks.into()]).unwrap();
@@ -1295,7 +1295,7 @@ fn write_vectors(entry: &RegistryEntry, vector_column: &str, pks: &[String], vec
           WHERE {predicate}",
         tbl = entry.qualified_table(),
         vec = quote_ident(vector_column),
-        predicate = entry.pk_staging_join_clause("t", "d", "pk"),
+        predicate = crate::registry::pk_staging_join_clause(entry, "t", "d", "pk"),
     );
     Spi::connect_mut(|c| {
         c.update(
@@ -1694,6 +1694,26 @@ pub mod mock {
 
         async fn list_models(&self) -> Result<Vec<ModelInfo>, PvError> {
             Ok(Vec::new())
+        }
+    }
+
+    /// Drain the queue through this client (dim-`dim` vectors, model "m").
+    pub fn drain(dim: usize) {
+        use crate::jobs::{apply_group, claim_and_read, embed_with_bisection, split_items};
+        let client = MockClient::new(dim);
+        loop {
+            let groups = claim_and_read(64, 300.0);
+            if groups.is_empty() {
+                return;
+            }
+            for g in groups {
+                let routing = g.routing.clone();
+                let (nj, ej) = split_items(g.items);
+                let texts: Vec<String> = ej.iter().map(|e| e.4.clone()).collect();
+                let outcomes =
+                    embed_with_bisection(&client, "m", &Default::default(), 1000, &texts);
+                apply_group(g.entry.id, &routing, &nj, &ej, &outcomes, 5, 5000);
+            }
         }
     }
 }

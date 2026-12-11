@@ -10,7 +10,7 @@ use postvec_core::{
     chunking,
     registry::{
         distance_opclass, parse_vector, quote_ident as qi, quote_literal_estring as ql,
-        serialize_vector,
+        serialize_vector, RegistryEntry,
     },
 };
 use sqlx::{Connection, Executor, PgConnection, Row};
@@ -92,6 +92,18 @@ pub(super) async fn step(
     Ok(progress)
 }
 
+/// The cursor watermark, compared with the key type's own btree operator so
+/// the seek agrees with ORDER BY (see `PK_BTREE_OPERATOR_SQL`).
+async fn watermark_clause(
+    conn: &mut PgConnection,
+    e: &RegistryEntry,
+    alias: &str,
+    watermark: &str,
+) -> Result<String> {
+    let gt = worker::key_operator(conn, e, 5).await?;
+    Ok(e.pk_watermark_clause(alias, watermark, &gt))
+}
+
 async fn local(conn: &mut PgConnection, id: i64, db: &ManagedDb) -> Result<bool> {
     let mut tx = conn.begin().await?;
     worker::guard(&mut tx, true).await?;
@@ -110,11 +122,10 @@ async fn local(conn: &mut PgConnection, id: i64, db: &ManagedDb) -> Result<bool>
         .fetch_one(&mut *tx)
         .await?;
         if queued < i64::from(db.batch_size) {
-            let watermark = e
-                .backfill_watermark
-                .as_ref()
-                .map(|w| e.pk_watermark_clause("t", w))
-                .unwrap_or_default();
+            let watermark = match &e.backfill_watermark {
+                Some(w) => watermark_clause(&mut tx, &e, "t", w).await?,
+                None => String::new(),
+            };
             let all: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM postvec.settings WHERE key='backfill_all:'||$1::text)",
             )
@@ -161,7 +172,8 @@ async fn local(conn: &mut PgConnection, id: i64, db: &ManagedDb) -> Result<bool>
             continue;
         }
         let src = qi(&e.source_column);
-        let row:Option<(Option<String>,Option<i64>)>=sqlx::query_as(&format!("SELECT CASE WHEN octet_length({src}::text)<=$2 THEN {src}::text END,octet_length({src}::text)::bigint FROM {} WHERE {} FOR SHARE",e.qualified_table(),worker::pk_pred(&e,"","$1"))) .bind(&pk).bind(chunking::MAX_DOCUMENT_BYTES as i64).fetch_optional(&mut *tx).await?;
+        let eq = worker::key_operator(&mut tx, &e, 3).await?;
+        let row:Option<(Option<String>,Option<i64>)>=sqlx::query_as(&format!("SELECT CASE WHEN octet_length({src}::text)<=$2 THEN {src}::text END,octet_length({src}::text)::bigint FROM {} WHERE {} FOR SHARE",e.qualified_table(),worker::pk_pred(&e,"","$1",&eq))) .bind(&pk).bind(chunking::MAX_DOCUMENT_BYTES as i64).fetch_optional(&mut *tx).await?;
         let text = row.as_ref().and_then(|r| r.0.as_deref()).unwrap_or("");
         let chunks = if row
             .as_ref()
@@ -240,7 +252,8 @@ async fn migrate(
     let via: serde_json::Value = serde_json::from_str(&m.get::<String, _>("resolved_via"))?;
     let reembed = via["kind"] == "reembed";
     let last: Option<String> = m.get("last_pk");
-    let (from, key, text, len, _) = worker::source(&e);
+    let eq = worker::key_operator(&mut tx, &e, 3).await?;
+    let (from, key, text, len, _) = worker::source(&e, &eq);
     let alias = if e.is_recursive() { "c" } else { "s" };
     let (expr, len) = if reembed {
         (text, len)
@@ -257,9 +270,10 @@ async fn migrate(
         )
     } else {
         (
-            last.as_ref()
-                .map(|w| e.pk_watermark_clause("s", w))
-                .unwrap_or_default(),
+            match &last {
+                Some(w) => watermark_clause(&mut tx, &e, "s", w).await?,
+                None => String::new(),
+            },
             e.pk_order_expr("s"),
         )
     };
@@ -324,7 +338,7 @@ async fn migrate(
         let key = if e.is_recursive() {
             "postvec_chunk_id=$2::bigint".to_string()
         } else {
-            worker::pk_pred(&e, "", "$2")
+            worker::pk_pred(&e, "", "$2", &eq)
         };
         let write = format!(
             "UPDATE {} SET {}=$1::{} WHERE {key} AND xmin::text=$3 AND {} IS NULL",

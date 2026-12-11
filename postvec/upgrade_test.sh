@@ -175,6 +175,20 @@ SELECT postvec.enable('public.wide', 'body', 'm', backfill => false);
 UPDATE postvec.registry SET backfill_mode = 'cursor', backfill_watermark = '1000'
  WHERE table_name = 'wide';
 
+-- Cursor fills the upgrade must not rewind: an observed entry (its rows
+-- behind the watermark are the operator's to embed) and a synced one whose
+-- dead-lettered job waits for an explicit retry_dead().
+CREATE TABLE observed (id bigint PRIMARY KEY, body text, emb vector(3));
+SELECT postvec.adopt('public.observed', 'body', 'emb', 'm', sync => false,
+                     backfill => 'missing', backfill_mode => 'cursor');
+CREATE TABLE deadwide (id bigint PRIMARY KEY, body text);
+SELECT postvec.enable('public.deadwide', 'body', 'm', backfill => false);
+UPDATE postvec.registry SET backfill_mode = 'cursor', backfill_watermark = '2'
+ WHERE table_name IN ('observed', 'deadwide');
+INSERT INTO postvec.jobs_dead (job_id, registry_id, pk_value, op, last_error)
+SELECT 0, r.id, '1', 'embed', 'seeded dead job'
+  FROM postvec.registry r WHERE r.table_name = 'deadwide';
+
 -- A dead-lettered job.
 INSERT INTO postvec.jobs_dead (job_id, registry_id, pk_value, op, last_error)
 SELECT 0, r.id, '2', 'embed', 'seeded dead job'
@@ -229,14 +243,15 @@ echo "    ok  parked across the version skew: no claims, no writes, no heartbeat
 DURING_OUT="$("${PSQL[@]}" -d upg -At <<SQL
 BEGIN;
 ALTER EXTENSION postvec UPDATE;
-SELECT 'watermark:' || coalesce(backfill_watermark, 'reset') FROM postvec.registry WHERE table_name = 'wide';
+SELECT 'watermark:' || string_agg(table_name || '=' || coalesce(backfill_watermark, 'reset'), ',' ORDER BY table_name)
+  FROM postvec.registry WHERE table_name IN ('wide', 'observed', 'deadwide');
 $DIGEST_SQL;
 COMMIT;
 SQL
 )"
 DURING="$(tail -1 <<<"$DURING_OUT")"
-grep -qx 'watermark:reset' <<<"$DURING_OUT" \
-    || fail "the upgrade did not restart the in-flight cursor fill ($(grep '^watermark:' <<<"$DURING_OUT"))"
+grep -qx 'watermark:deadwide=2,observed=2,wide=reset' <<<"$DURING_OUT" \
+    || fail "the upgrade must restart only the synced in-flight cursor fill without dead jobs ($(grep '^watermark:' <<<"$DURING_OUT"))"
 [ "$DURING" = "$BEFORE" ] || fail "rows changed during the upgrade
   before: $BEFORE
   after:  $DURING"
@@ -289,6 +304,17 @@ DROP ROLE upgrade_search_reader;
 SQL
 done
 echo "    ok  upgrade and direct restore kept the old backup's rows, view and EXECUTE restrictions"
+
+# A vector column created before 0.7.0 has no ownership comment, so an
+# automatic drop refuses it on both routes.
+for ab_db in upg restored; do
+    [ "$("${PSQL[@]}" -d "$ab_db" -Atc "SELECT count(*) FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'body_semantic' AND col_description(attrelid, attnum) IS NULL")" = 1 ] \
+        || fail "$ab_db: the column created before 0.7.0 has an ownership comment"
+    refused="$("${PSQL[@]}" -d "$ab_db" -Atc "BEGIN; SELECT postvec.disable('notes', 'body', drop_column => true); ROLLBACK" 2>&1 || true)"
+    grep -q "lacks postvec's exact ownership comment" <<<"$refused" \
+        || fail "$ab_db: drop_column accepted a column without ownership proof ($refused)"
+done
+echo "    ok  columns created before 0.7.0 stay unproven: drop_column refuses them"
 
 # 3b. Versions agree: the worker resumes, heartbeats, and drains the backlog.
 for _ in $(seq 1 150); do

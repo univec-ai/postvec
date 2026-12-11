@@ -21,6 +21,7 @@
 //!    the new column held a vector for again under the original model.
 
 use crate::api::embed::resolve_convert;
+use crate::api::registry as reg;
 use crate::api::registry::{
     assert_owner, build_vector_index, resolve_dim, resolve_relation, validate_choice,
 };
@@ -224,6 +225,46 @@ pub(crate) fn inspect_column_swap(rel_oid: pg_sys::Oid, column: &str) -> ColumnS
         blocking_dependents: blocking,
         dependent_indexes,
     }
+}
+
+/// What to do about column `col`, which lacks all of `proofs`: when another
+/// column carries one, put that column back under the name; only when none
+/// survives (a migration started before 0.7.0), confirm `col` with the first.
+fn recovery_step(qtable: &str, col: &str, proofs: &[String]) -> String {
+    match reg::columns_with_marker(qtable, proofs).first() {
+        Some(holder) => format!(
+            "  postvec's proof for {col:?} is on {holder:?}: rename {col:?} away and {holder:?} \
+             back to {col:?}."
+        ),
+        None => format!(
+            "  only if {col:?} is the migration's column (a migration started before 0.7.0 has \
+             no comment): COMMENT ON COLUMN {qtable}.{} IS {};{}",
+            quote_ident(col),
+            crate::registry::quote_literal(&proofs[0]),
+            if reg::column_comment(qtable, col).flatten().is_some() {
+                " This replaces its current comment; save it first."
+            } else {
+                ""
+            },
+        ),
+    }
+}
+
+/// The swap hazards of the entry's vector column, less postvec's ownership
+/// comments: the entry's own, which the replacement column gets too, and the
+/// source proof of `migration`.
+fn entry_swap_hazards(
+    rel_oid: pg_sys::Oid,
+    entry: &RegistryEntry,
+    migration: Option<i64>,
+) -> ColumnSwapHazards {
+    let mut hazards = inspect_column_swap(rel_oid, &entry.vector_column);
+    let own: Vec<String> = std::iter::once(reg::owned_column_marker(entry.id))
+        .chain(migration.map(reg::migration_source_marker))
+        .map(|marker| format!("column comment: {marker}"))
+        .collect();
+    hazards.lossy_metadata.retain(|m| !own.contains(m));
+    hazards
 }
 
 /// Inspect the exact live attribute (`attnum` resolved from the relation OID
@@ -658,7 +699,7 @@ fn migrate(
     // a dependent (it omits the vector column), so a clean chunked entry
     // sails through. User-created views on the destination gate finalize
     // exactly like column mode.
-    let hazards = inspect_column_swap(rel.oid, &entry.vector_column);
+    let hazards = entry_swap_hazards(rel.oid, &entry, None);
     if !hazards.lossy_metadata.is_empty() {
         error!(
             "postvec: {vec:?} on {qtable} carries column-local metadata that the migration \
@@ -768,6 +809,20 @@ fn migrate(
     )
     .unwrap()
     .expect("migrations insert returned no id");
+    if !entry.is_recursive() {
+        reg::mark_column(&qtable, &new_column, &reg::migration_column_marker(mid));
+        if !reg::column_proven(
+            &qtable,
+            &entry.vector_column,
+            &reg::owned_column_marker(entry.id),
+        ) {
+            reg::mark_column(
+                &qtable,
+                &entry.vector_column,
+                &reg::migration_source_marker(mid),
+            );
+        }
+    }
 
     Spi::run_with_args(
         "UPDATE postvec.registry SET state = 'migrating' WHERE id = $1",
@@ -891,8 +946,40 @@ fn migration_finalize(migration_id: i64) {
     if current.as_deref() != Some("awaiting_finalize") {
         error!("postvec: migration {migration_id} is now {current:?}; nothing to finalize");
     }
+    // Both columns of the swap need postvec's proof: the scratch column its
+    // migration marker, the source this migration's mark or the entry's
+    // marker. A proof found on another column is named; a column is offered
+    // for confirmation only when no proof survives (a migration started
+    // before 0.7.0).
+    if !entry.is_recursive() {
+        let scratch = [reg::migration_column_marker(migration_id)];
+        let source = [
+            reg::migration_source_marker(migration_id),
+            reg::owned_column_marker(entry.id),
+        ];
+        let mut steps = Vec::new();
+        for (name, proofs) in [
+            (&m.new_column, &scratch[..]),
+            (&entry.vector_column, &source[..]),
+        ] {
+            if proofs.iter().any(|p| reg::column_proven(&qtable, name, p)) {
+                continue;
+            }
+            steps.push(recovery_step(&qtable, name, proofs));
+        }
+        if !steps.is_empty() {
+            error!(
+                "postvec: migration {migration_id} cannot prove which columns it swaps; it \
+                 remains 'awaiting_finalize'.\n{}\nThen run \
+                 postvec.migration_finalize({migration_id}) again, or \
+                 postvec.migration_abort({migration_id}).",
+                steps.join("\n")
+            );
+        }
+    }
+
     let target_rel = resolve_relation(&entry.qualified_vector_table());
-    let hazards = inspect_column_swap(target_rel.oid, &entry.vector_column);
+    let hazards = entry_swap_hazards(target_rel.oid, &entry, Some(migration_id));
     if !hazards.is_clean_for_finalize() {
         // Neither DROP nor RENAME has run: the migration stays
         // 'awaiting_finalize' with both columns intact, and finalize can be
@@ -933,6 +1020,13 @@ fn migration_finalize(migration_id: i64) {
         "ALTER TABLE {qtable} RENAME COLUMN {new_col} TO {old_col}"
     ))
     .unwrap_or_else(|e| error!("postvec: renaming the new vector column failed: {e}"));
+    if !entry.is_recursive() {
+        reg::mark_column(
+            &qtable,
+            &entry.vector_column,
+            &reg::owned_column_marker(entry.id),
+        );
+    }
     // After the swap the live column *is* postvec's (the old one was dropped,
     // the postvec-created `_new` renamed into its place), so ownership flips
     // in the same registry update that moves model/dim — without this, an
@@ -1051,7 +1145,39 @@ fn migration_abort(migration_id: i64) {
     abortable(&m);
     let entry = RegistryEntry::load(m.registry_id).unwrap();
 
-    if entry.trigger_mode != "none" {
+    // An entry quarantine disabled stays disabled. One whose vector column is
+    // gone is quarantined now, before an application column can take the
+    // name. One that resumes makes the worker write its column again, so the
+    // column must be the migration's source, not one that took its name.
+    let mut resume = entry.state != "disabled";
+    if resume && !entry.is_recursive() {
+        let col = &entry.vector_column;
+        let proofs = [
+            reg::migration_source_marker(migration_id),
+            reg::owned_column_marker(entry.id),
+        ];
+        if reg::column_comment(&qtable, col).is_none() {
+            reg::quarantine_entry(&entry, "its vector column is gone (migration_abort)");
+            resume = false;
+        } else if !proofs.iter().any(|p| reg::column_proven(&qtable, col, p)) {
+            error!(
+                "postvec: {col:?} on {qtable} lacks the exact comment postvec set for migration \
+                 {migration_id}, so postvec cannot prove it is the column the entry writes; an \
+                 abort would let the worker write into it. The migration stays '{}'.\n{}\nThen \
+                 run:\n  SELECT postvec.migration_abort({migration_id});",
+                m.state,
+                recovery_step(&qtable, col, &proofs),
+            );
+        }
+    }
+
+    let scratch_proven = entry.is_recursive()
+        || reg::column_proven(
+            &qtable,
+            &m.new_column,
+            &reg::migration_column_marker(migration_id),
+        );
+    if resume && entry.trigger_mode != "none" {
         let new_col = quote_ident(&m.new_column);
         let q = if entry.is_recursive() {
             format!(
@@ -1062,22 +1188,15 @@ fn migration_abort(migration_id: i64) {
                 old = quote_ident(&entry.vector_column),
             )
         } else {
-            // A new column dropped by hand no longer says which rows it
-            // holds: every row is queued then.
-            let kept = Spi::get_one_with_args::<bool>(
-                "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass($1)
-                    AND attname = $2 AND NOT attisdropped)",
-                &[qtable.as_str().into(), m.new_column.as_str().into()],
-            )
-            .unwrap()
-            .unwrap_or(false);
+            // A new column dropped or replaced by hand no longer says which
+            // rows it holds: every row is queued then.
             format!(
                 "INSERT INTO postvec.jobs (registry_id, pk_value)
                  SELECT {id}, {pk} FROM {qtable} WHERE {src} IS NOT NULL{written}",
                 id = entry.id,
                 pk = entry.pk_text_expr(""),
                 src = quote_ident(&entry.source_column),
-                written = if kept {
+                written = if scratch_proven {
                     format!(" AND {new_col} IS NOT NULL")
                 } else {
                     String::new()
@@ -1092,22 +1211,49 @@ fn migration_abort(migration_id: i64) {
         })
         .unwrap_or_else(|e| error!("postvec: queueing the original model again failed: {e}"));
     }
-    Spi::run(&format!(
-        "ALTER TABLE {qtable} DROP COLUMN IF EXISTS {col}",
-        col = quote_ident(&m.new_column),
-    ))
-    .unwrap_or_else(|e| error!("postvec: dropping the migration column failed: {e}"));
-    Spi::run_with_args(
-        "UPDATE postvec.registry SET state = 'active' WHERE id = $1",
-        &[entry.id.into()],
-    )
-    .unwrap();
+    if !entry.is_recursive() {
+        reg::clear_marker(&qtable, &reg::migration_source_marker(migration_id));
+    }
+    if scratch_proven {
+        Spi::run(&format!(
+            "ALTER TABLE {qtable} DROP COLUMN IF EXISTS {col}",
+            col = quote_ident(&m.new_column),
+        ))
+        .unwrap_or_else(|e| error!("postvec: dropping the migration column failed: {e}"));
+    } else if reg::column_comment(&qtable, &m.new_column).is_some() {
+        let scratch = [reg::migration_column_marker(migration_id)];
+        let drop = match reg::columns_with_marker(&qtable, &scratch).first() {
+            Some(holder) => format!(
+                "The migration's column is {holder:?}; drop it with ALTER TABLE {qtable} DROP \
+                 COLUMN {};",
+                quote_ident(holder)
+            ),
+            None => format!(
+                "If it is that column, run: ALTER TABLE {qtable} DROP COLUMN {};",
+                quote_ident(&m.new_column)
+            ),
+        };
+        warning!(
+            "postvec: migration_abort() keeps {col:?} on {qtable}: it lacks the exact comment \
+             postvec set when migration {migration_id} created it. {drop}",
+            col = m.new_column,
+        );
+    }
+    if resume {
+        Spi::run_with_args(
+            "UPDATE postvec.registry SET state = 'active' WHERE id = $1",
+            &[entry.id.into()],
+        )
+        .unwrap();
+    }
     Spi::run_with_args(
         "UPDATE postvec.migrations SET state = 'aborted', finished_at = now() WHERE id = $1",
         &[migration_id.into()],
     )
     .unwrap();
-    crate::worker::worker_kick();
+    if resume {
+        crate::worker::worker_kick();
+    }
     log!(
         "postvec: migration {migration_id} aborted on {}.{}",
         entry.table_schema,

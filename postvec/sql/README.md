@@ -19,7 +19,8 @@ From the first released version:
 3. Per-entry trigger functions (`postvec.trg_ins_<id>` and the rest) are
    generated at runtime. If an upgrade changes the trigger template, the
    script must regenerate them for every registry row (a `DO` block over
-   `postvec.registry`).
+   `postvec.registry`). Exception: 0.6.0 to 0.7.0 changes the key trigger and
+   regenerates nothing; entries created before 0.7.0 keep their triggers.
 4. Every upgrade script starts by taking the schema lock exclusively:
 
    ```sql

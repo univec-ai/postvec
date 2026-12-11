@@ -383,6 +383,41 @@ mod tests {
         fx.cleanup();
     }
 
+    /// uninstall() reads its entries, then waits behind a discard that drops
+    /// the challenger's column and commits an application column of the same
+    /// name and type. It reads the entry again under the source lock and
+    /// keeps the replacement.
+    #[pg_test]
+    fn ab_uninstall_behind_a_discard_keeps_the_replacement() {
+        let fx = Fixture::new("cc_ab_own");
+        let mut w = fx.session();
+        setup_entry(&mut w, "cc_ab_own", "", "");
+        w.batch_execute(
+            "INSERT INTO postvec.models (name,model_type,target_model,target_dim,raw)
+                VALUES ('cc_own_b','embed','cc_own_b',3,'{}') ON CONFLICT (name) DO NOTHING;
+             SELECT postvec.add_model('cc_ab_own','body','cc_own_b','bv',fill=>'embed');
+             INSERT INTO cc_ab_own(body) VALUES ('a'), ('b');
+             BEGIN;
+             SELECT postvec.disable_model('cc_ab_own','body','cc_own_b',drop_column=>true);
+             ALTER TABLE cc_ab_own ADD COLUMN bv vector(3) DEFAULT '[0,0,1]';",
+        )
+        .unwrap();
+        let mut u = fx.session();
+        let pid = backend_pid(&mut u);
+        let run = std::thread::spawn(move || {
+            u.query_one("SELECT postvec.uninstall(drop_columns=>true)", &[])
+        });
+        wait_until_blocked(pid);
+        w.batch_execute("COMMIT").unwrap();
+        run.join().unwrap().unwrap();
+        let kept: i64 = w
+            .query_one("SELECT count(bv) FROM cc_ab_own", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(kept, 2, "the committed replacement keeps its values");
+        fx.cleanup();
+    }
+
     #[pg_test]
     fn ab_migration_preflight_allows_source_writes() {
         let fx = Fixture::new("cc_ab_preflight");

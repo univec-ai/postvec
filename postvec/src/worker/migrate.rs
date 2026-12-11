@@ -325,7 +325,7 @@ pub fn read_migration_batch(migration_id: i64, limit: i32) -> BatchRead {
                        FROM unnest($1::text[], $2::int8[]) AS u(k, len)
                        JOIN {tbl} t ON {join}",
                     tbl = entry.qualified_table(),
-                    join = entry.pk_staging_join_clause("t", "u", "k"),
+                    join = crate::registry::pk_staging_join_clause(&entry, "t", "u", "k"),
                 )
             };
             let mut texts: std::collections::BTreeMap<String, String> = Spi::connect(|c| {
@@ -719,7 +719,7 @@ pub fn apply_migration_batch(batch: &MigrationBatch, results: &[RowResult]) -> M
         let predicate = if entry.is_recursive() {
             "t.postvec_chunk_id = d.pk::bigint".to_string()
         } else {
-            entry.pk_staging_join_clause("t", "d", "pk")
+            crate::registry::pk_staging_join_clause(&entry, "t", "d", "pk")
         };
         let seed_guard = if seed {
             format!(
@@ -1278,6 +1278,430 @@ mod tests {
         assert_eq!(batch.pks, vec!["2.0"]);
     }
 
+    /// A composite key is queued as its row text, so respelling it (1.0 to
+    /// 1.00) queues the new text in either trigger mode, and the stale donor
+    /// does not seed.
+    #[pg_test]
+    fn ab_seed_skips_a_respelled_composite_key() {
+        seed_models();
+        for mode in ["statement", "row"] {
+            let t = format!("nc_{mode}");
+            Spi::run(&format!(
+                "CREATE TABLE {t} (id numeric, tenant int, body text, PRIMARY KEY (id, tenant));
+                 INSERT INTO {t} VALUES (1.0, 7, 'first'), (2.0, 7, 'first');
+                 SELECT postvec.enable('{t}','body','m', backfill => false, trigger_mode => '{mode}');
+                 UPDATE {t} SET body_semantic = '[1,0,0]';
+                 DELETE FROM postvec.jobs;
+                 UPDATE {t} SET body = 'second' WHERE id = 1;
+                 UPDATE {t} SET id = 1.00 WHERE id = 1;"
+            ))
+            .unwrap();
+            assert_eq!(
+                Spi::get_one::<Vec<String>>(
+                    "SELECT array_agg(pk_value ORDER BY pk_value) FROM postvec.jobs"
+                )
+                .unwrap(),
+                Some(vec!["(1.0,7)".to_string(), "(1.00,7)".to_string()]),
+                "{mode}"
+            );
+            let challenger =
+                Spi::get_one::<i64>(&format!("SELECT postvec.add_model('{t}','body','m2','bv')"))
+                    .unwrap()
+                    .unwrap();
+            let mid = Spi::get_one_with_args::<i64>(
+                "SELECT id FROM postvec.migrations WHERE registry_id = $1",
+                &[challenger.into()],
+            )
+            .unwrap()
+            .unwrap();
+            let BatchRead::Work(batch) = read_migration_batch(mid, 10) else {
+                panic!("no seed batch")
+            };
+            assert_eq!(batch.pks, vec!["(2.0,7)"], "{mode}");
+        }
+    }
+
+    /// Finalize drops the source column only with the entry's marker or the
+    /// source proof migrate() set: an application column that takes the
+    /// source's name, older or newer, is kept. An adopted source gets the
+    /// proof at migrate(), and abort clears it; a source from before 0.7.0
+    /// finalizes after the operator sets the printed comment.
+    #[pg_test]
+    fn finalize_drops_only_the_proven_source() {
+        docs_enabled();
+        Spi::run(
+            "ALTER TABLE docs ADD COLUMN app vector(3); UPDATE docs SET app = '[0,0,1]';
+             COMMENT ON COLUMN docs.app IS 'reporting';",
+        )
+        .unwrap();
+        let mid = n("SELECT postvec.migrate('docs','body','m2')");
+        Spi::run(&format!(
+            "UPDATE postvec.migrations SET state = 'awaiting_finalize' WHERE id = {mid};
+             DELETE FROM postvec.jobs;"
+        ))
+        .unwrap();
+        for (replace, undo) in [
+            (
+                "ALTER TABLE docs RENAME COLUMN app TO body_semantic",
+                "ALTER TABLE docs RENAME COLUMN body_semantic TO app",
+            ),
+            (
+                "ALTER TABLE docs ADD COLUMN body_semantic vector(3)",
+                "ALTER TABLE docs DROP COLUMN body_semantic",
+            ),
+        ] {
+            Spi::run(&format!(
+                "ALTER TABLE docs RENAME COLUMN body_semantic TO genuine_source; {replace}"
+            ))
+            .unwrap();
+            // The refusal names the column with the proof and offers no
+            // statement that would certify the replacement.
+            Spi::run(&format!(
+                "DO $c$ BEGIN
+                    PERFORM postvec.migration_finalize({mid});
+                    RAISE EXCEPTION 'finalize accepted a replaced source';
+                 EXCEPTION WHEN OTHERS THEN
+                    IF position('proof for \"body_semantic\" is on \"genuine_source\"' IN SQLERRM) = 0
+                       OR position('COMMENT ON COLUMN' IN SQLERRM) > 0 THEN RAISE; END IF;
+                 END $c$"
+            ))
+            .unwrap();
+            Spi::run(&format!(
+                "{undo}; ALTER TABLE docs RENAME COLUMN genuine_source TO body_semantic"
+            ))
+            .unwrap();
+        }
+        Spi::run(&format!("SELECT postvec.migration_finalize({mid})")).unwrap();
+        assert!(!has_column("genuine_source") && !has_column("body_semantic_new"));
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT col_description('docs'::regclass, attnum) || ':' || count(*) OVER ()
+                   FROM pg_attribute a JOIN docs d ON a.attrelid = 'docs'::regclass
+                  WHERE a.attname = 'app' AND d.app = '[0,0,1]' LIMIT 1"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("reporting:4"),
+            "the application column keeps its values and annotation"
+        );
+
+        Spi::run(
+            "CREATE TABLE held (id bigint PRIMARY KEY, body text, emb vector(3));
+             INSERT INTO held VALUES (1, 'a');
+             SELECT postvec.adopt('held','body','emb','m', backfill => 'none');",
+        )
+        .unwrap();
+        let comment = || {
+            Spi::get_one::<String>(
+                "SELECT col_description('held'::regclass, attnum) FROM pg_attribute
+                  WHERE attrelid = 'held'::regclass AND attname = 'emb'",
+            )
+            .unwrap()
+        };
+        let aborted = n("SELECT postvec.migrate('held','body','m2')");
+        assert_eq!(
+            comment(),
+            Some(crate::api::registry::migration_source_marker(aborted))
+        );
+        Spi::run(&format!("SELECT postvec.migration_abort({aborted})")).unwrap();
+        assert_eq!(comment(), None, "abort clears the source proof");
+        let mid = n("SELECT postvec.migrate('held','body','m2')");
+        let marker =
+            crate::registry::quote_literal(&crate::api::registry::migration_source_marker(mid));
+        Spi::run(&format!(
+            "UPDATE postvec.migrations SET state = 'awaiting_finalize' WHERE id = {mid};
+             COMMENT ON COLUMN held.emb IS NULL;"
+        ))
+        .unwrap();
+        assert_ab_refuses(
+            &format!("PERFORM postvec.migration_finalize({mid})"),
+            &format!("COMMENT ON COLUMN \"public\".\"held\".\"emb\" IS {marker}"),
+        );
+        Spi::run(&format!(
+            "COMMENT ON COLUMN held.emb IS {marker};
+             SELECT postvec.migration_finalize({mid});"
+        ))
+        .unwrap();
+        assert_eq!(
+            comment(),
+            Some(crate::api::registry::owned_column_marker(n(
+                "SELECT id FROM postvec.registry WHERE table_name = 'held'"
+            )))
+        );
+    }
+
+    /// Abort makes the worker write the registered column again, so it needs
+    /// the same proof as finalize: with the source's name taken by an older
+    /// or a new application column, on an owned or an adopted entry, abort
+    /// refuses and names the column that carries the proof. Putting that
+    /// column back lets abort run; the queue drain and a later edit leave the
+    /// application column alone.
+    #[pg_test]
+    fn abort_resumes_only_the_proven_source() {
+        docs_enabled();
+        Spi::run(
+            "CREATE TABLE held (id bigint PRIMARY KEY, body text, emb vector(3));
+             INSERT INTO held VALUES (1, 'one'), (2, 'two');
+             SELECT postvec.adopt('held','body','emb','m', backfill => 'none');
+             ALTER TABLE docs ADD COLUMN app vector(3);
+             ALTER TABLE held ADD COLUMN app vector(3);",
+        )
+        .unwrap();
+        let drain = || crate::jobs::mock::drain(3);
+        for (table, col) in [("docs", "body_semantic"), ("held", "emb")] {
+            for (replace, undo) in [
+                (
+                    format!("ALTER TABLE {table} RENAME COLUMN app TO {col}"),
+                    format!("ALTER TABLE {table} RENAME COLUMN {col} TO app"),
+                ),
+                (
+                    format!("ALTER TABLE {table} ADD COLUMN {col} vector(3) DEFAULT '[0,0,1]'"),
+                    format!("ALTER TABLE {table} DROP COLUMN {col}"),
+                ),
+            ] {
+                let mid = n(&format!("SELECT postvec.migrate('{table}','body','m2')"));
+                Spi::run(&format!(
+                    "UPDATE postvec.migrations SET state = 'awaiting_finalize' WHERE id = {mid};
+                     DELETE FROM postvec.jobs;
+                     UPDATE {table} SET app = '[0,0,1]';
+                     ALTER TABLE {table} RENAME COLUMN {col} TO genuine_source;
+                     {replace};"
+                ))
+                .unwrap();
+                assert_ab_refuses(
+                    &format!("PERFORM postvec.migration_abort({mid})"),
+                    "is on \"genuine_source\"",
+                );
+                Spi::run(&format!(
+                    "{undo}; ALTER TABLE {table} RENAME COLUMN genuine_source TO {col};
+                     SELECT postvec.migration_abort({mid});"
+                ))
+                .unwrap();
+                drain();
+                Spi::run(&format!(
+                    "UPDATE {table} SET body = body || ' edited' WHERE id = 1"
+                ))
+                .unwrap();
+                drain();
+                assert_eq!(
+                    n(&format!(
+                        "SELECT count(*) FROM {table} WHERE app IS DISTINCT FROM '[0,0,1]'"
+                    )),
+                    0,
+                    "{table}: {replace}"
+                );
+            }
+        }
+    }
+
+    /// Abort never resumes an entry it cannot write safely: with its vector
+    /// column gone the entry is quarantined, and an entry quarantine already
+    /// disabled stays disabled.
+    #[pg_test]
+    fn abort_never_resumes_a_gone_or_quarantined_entry() {
+        let id = docs_enabled();
+        let state = || {
+            Spi::get_one_with_args::<String>(
+                "SELECT state FROM postvec.registry WHERE id = $1",
+                &[id.into()],
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mid = n("SELECT postvec.migrate('docs','body','m2')");
+        Spi::run(&format!(
+            "ALTER TABLE docs DROP COLUMN body_semantic;
+             SELECT postvec.migration_abort({mid});"
+        ))
+        .unwrap();
+        assert_eq!(state(), "disabled");
+        assert_eq!(n("SELECT count(*) FROM postvec.jobs"), 0);
+        assert!(!has_column("body_semantic_new"));
+
+        Spi::run(
+            "CREATE TABLE q2 (id bigint PRIMARY KEY, body text, emb vector(3));
+             INSERT INTO q2 VALUES (1, 'one');",
+        )
+        .unwrap();
+        let id = n("SELECT postvec.adopt('q2','body','emb','m', backfill => 'none')");
+        let mid = n("SELECT postvec.migrate('q2','body','m2')");
+        let entry = crate::registry::RegistryEntry::load(id).unwrap();
+        crate::api::registry::quarantine_entry(&entry, "test");
+        Spi::run(&format!(
+            "SELECT postvec.migration_abort({mid});
+             UPDATE q2 SET body = 'edited';"
+        ))
+        .unwrap();
+        assert_eq!(
+            Spi::get_one_with_args::<String>(
+                "SELECT r.state || ':' || m.state FROM postvec.registry r
+                   JOIN postvec.migrations m ON m.registry_id = r.id WHERE r.id = $1",
+                &[id.into()],
+            )
+            .unwrap()
+            .as_deref(),
+            Some("disabled:aborted")
+        );
+        assert_eq!(n("SELECT count(*) FROM postvec.jobs"), 0);
+        assert!(!Spi::get_one::<bool>(
+            "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'q2'::regclass
+                             AND attname = 'emb_new' AND NOT attisdropped)"
+        )
+        .unwrap()
+        .unwrap());
+    }
+
+    /// A migration's source proof and a deleted entry's marker are cleared
+    /// wherever they sit: after a rename, uninstall (either mode) and a new
+    /// adoption leave no stale comment, and the next migration starts.
+    #[pg_test]
+    fn cleared_markers_follow_a_renamed_column() {
+        seed_models();
+        Spi::run(
+            "CREATE TABLE held (id bigint PRIMARY KEY, body text, emb vector(3), app vector(3));
+             SELECT postvec.adopt('held','body','emb','m', backfill => 'none');",
+        )
+        .unwrap();
+        let comment = |col: &str| {
+            Spi::get_one::<String>(&format!(
+                "SELECT col_description('held'::regclass, attnum) FROM pg_attribute
+                  WHERE attrelid = 'held'::regclass AND attname = '{col}'"
+            ))
+            .unwrap()
+        };
+        for drop_columns in [false, true] {
+            n("SELECT postvec.migrate('held','body','m2')");
+            Spi::run(&format!(
+                "ALTER TABLE held RENAME COLUMN emb TO kept_vector;
+                 ALTER TABLE held RENAME COLUMN app TO emb;
+                 SELECT postvec.uninstall(drop_columns => {drop_columns});
+                 ALTER TABLE held DROP COLUMN IF EXISTS emb_new;
+                 ALTER TABLE held RENAME COLUMN emb TO app;
+                 ALTER TABLE held RENAME COLUMN kept_vector TO emb;"
+            ))
+            .unwrap();
+            assert_eq!(
+                comment("emb"),
+                None,
+                "uninstall({drop_columns}) cleared the source proof"
+            );
+            Spi::run("SELECT postvec.adopt('held','body','emb','m', backfill => 'none')").unwrap();
+        }
+        n("SELECT postvec.migrate('held','body','m2')");
+
+        // enable, retain, rename, adopt: the deleted entry's marker goes too.
+        Spi::run(
+            "CREATE TABLE kept (id bigint PRIMARY KEY, body text);
+             SELECT postvec.enable('kept','body','m', backfill => false);
+             SELECT postvec.disable('kept','body');
+             ALTER TABLE kept RENAME COLUMN body_semantic TO retained;
+             SELECT postvec.adopt('kept','body','retained','m', backfill => 'none');",
+        )
+        .unwrap();
+        n("SELECT postvec.migrate('kept','body','m2')");
+    }
+
+    /// A migration's scratch column is proven by its own comment: abort,
+    /// uninstall and finalize keep an application column that took the
+    /// scratch name, and a confirmed legacy column finalizes and then carries
+    /// the entry's comment.
+    #[pg_test]
+    fn migration_scratch_column_needs_its_own_proof() {
+        docs_enabled();
+        let replace_scratch = || {
+            let mid = n("SELECT postvec.migrate('docs','body','m2')");
+            Spi::run(
+                "ALTER TABLE docs RENAME COLUMN body_semantic_new TO preserved;
+                 ALTER TABLE docs ADD COLUMN body_semantic_new vector(4) DEFAULT '[0,0,0,1]'",
+            )
+            .unwrap();
+            mid
+        };
+        let mid = replace_scratch();
+        Spi::run(&format!(
+            "UPDATE postvec.migrations SET state = 'awaiting_finalize' WHERE id = {mid}"
+        ))
+        .unwrap();
+        assert_ab_refuses(
+            &format!("PERFORM postvec.migration_finalize({mid})"),
+            "cannot prove which columns it swaps",
+        );
+        Spi::run(&format!("SELECT postvec.migration_abort({mid})")).unwrap();
+        assert_eq!(n("SELECT count(body_semantic_new) FROM docs"), 4);
+        assert_eq!(
+            n("SELECT count(*) FROM postvec.jobs"),
+            4,
+            "every row queued again"
+        );
+
+        // A scratch column from before 0.7.0 has no comment: the operator
+        // confirms it with the statement the refusal prints.
+        Spi::run("ALTER TABLE docs DROP COLUMN body_semantic_new, DROP COLUMN preserved").unwrap();
+        let mid = n("SELECT postvec.migrate('docs','body','m2')");
+        let marker =
+            crate::registry::quote_literal(&crate::api::registry::migration_column_marker(mid));
+        Spi::run(&format!(
+            "UPDATE postvec.migrations SET state = 'awaiting_finalize' WHERE id = {mid};
+             UPDATE docs SET body_semantic_new = '[1,0,0,0]';
+             COMMENT ON COLUMN docs.body_semantic_new IS NULL;"
+        ))
+        .unwrap();
+        assert_ab_refuses(
+            &format!("PERFORM postvec.migration_finalize({mid})"),
+            &format!("COMMENT ON COLUMN \"public\".\"docs\".\"body_semantic_new\" IS {marker}"),
+        );
+        Spi::run(&format!(
+            "COMMENT ON COLUMN docs.body_semantic_new IS {marker};
+             SELECT postvec.migration_finalize({mid});"
+        ))
+        .unwrap();
+        assert_eq!(
+            n("SELECT count(body_semantic) FROM docs"),
+            4,
+            "the confirmed column swapped in"
+        );
+
+        // An application column that takes a running migration's scratch
+        // name survives uninstall; the finalized column carries the entry's
+        // proof and goes.
+        n("SELECT postvec.migrate('docs','body','m3', strategy => 'reembed')");
+        Spi::run(
+            "ALTER TABLE docs RENAME COLUMN body_semantic_new TO preserved;
+             ALTER TABLE docs ADD COLUMN body_semantic_new vector(5) DEFAULT '[0,0,0,0,1]';
+             SELECT postvec.uninstall(drop_columns => true)",
+        )
+        .unwrap();
+        assert_eq!(n("SELECT count(body_semantic_new) FROM docs"), 4);
+        assert!(
+            !has_column("body_semantic"),
+            "the finalized column carried its proof"
+        );
+    }
+
+    /// A column without the ownership comment (one created before 0.7.0) is
+    /// refused with the statements that retire the model and drop it by hand.
+    #[pg_test]
+    fn unproven_column_refusal_prints_the_manual_retirement() {
+        docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','bv',fill=>'embed');
+             COMMENT ON COLUMN docs.bv IS NULL",
+        )
+        .unwrap();
+        let expected = "SELECT postvec.disable_model('\"public\".\"docs\"', 'body', 'm2'); \
+                        ALTER TABLE \"public\".\"docs\" DROP COLUMN \"bv\";";
+        assert_ab_refuses(
+            "PERFORM postvec.disable_model('docs','body','m2',drop_column=>true)",
+            expected,
+        );
+        Spi::run(expected).unwrap();
+        assert!(!has_column("bv"));
+        assert_eq!(
+            n("SELECT count(*) FROM postvec.registry WHERE table_name = 'docs' AND state <> 'disabled'"),
+            1
+        );
+    }
+
     fn n(sql: &str) -> i64 {
         Spi::get_one::<i64>(sql).unwrap().unwrap()
     }
@@ -1309,7 +1733,7 @@ mod tests {
         assert_eq!(n("SELECT count(bv) FROM docs"), 4);
     }
 
-    /// A retained column carries an exact ownership comment. Deferred cleanup
+    /// A created column carries an exact ownership comment. Deferred cleanup
     /// drops it through disable_model() or uninstall(); a same-name, same-type
     /// replacement has no comment and is never dropped.
     #[pg_test]
@@ -1326,7 +1750,7 @@ mod tests {
         )
         .unwrap()
         .unwrap_or_default()
-        .starts_with("postvec: retained vector column of registry entry"));
+        .starts_with("postvec: vector column created for registry entry"));
         Spi::run("ALTER TABLE docs DROP COLUMN bv; ALTER TABLE docs ADD COLUMN bv vector(4)")
             .unwrap();
         assert_ab_refuses(
@@ -1350,6 +1774,33 @@ mod tests {
         )
         .unwrap();
         assert!(!has_column("bv"));
+    }
+
+    /// The proof travels with the created column, not its name: after the
+    /// live column is renamed and an application column of the same name and
+    /// type takes its place, discard, retain-then-discard and uninstall all
+    /// keep the replacement.
+    #[pg_test]
+    fn ab_live_rename_keeps_the_replacement_column() {
+        docs_enabled();
+        Spi::run(
+            "SELECT postvec.add_model('docs','body','m2','bv',fill=>'embed');
+             ALTER TABLE docs RENAME COLUMN bv TO previous_owned;
+             ALTER TABLE docs ADD COLUMN bv vector(4) DEFAULT '[0,0,0,1]'",
+        )
+        .unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.disable_model('docs','body','m2',drop_column=>true)",
+            "cannot prove it is the column it created",
+        );
+        Spi::run("SELECT postvec.disable_model('docs','body','m2')").unwrap();
+        assert_ab_refuses(
+            "PERFORM postvec.disable_model('docs','body','m2',drop_column=>true)",
+            "cannot prove it is the column it created",
+        );
+        Spi::run("SELECT postvec.uninstall(drop_columns=>true)").unwrap();
+        assert_eq!(n("SELECT count(bv) FROM docs"), 4);
+        assert!(has_column("previous_owned"));
     }
 
     /// Registering a model again keeps the record of its retained column.
@@ -2829,7 +3280,12 @@ mod tests {
             Some("awaiting_finalize")
         );
 
-        Spi::run("COMMENT ON COLUMN docs.embedding IS NULL").unwrap();
+        // The remediation puts back the source proof migrate() set.
+        Spi::run(&format!(
+            "COMMENT ON COLUMN docs.embedding IS {}",
+            crate::registry::quote_literal(&crate::api::registry::migration_source_marker(mid))
+        ))
+        .unwrap();
         Spi::run(&format!("SELECT postvec.migration_finalize({mid})")).unwrap();
         assert_eq!(
             Spi::get_one_with_args::<String>(

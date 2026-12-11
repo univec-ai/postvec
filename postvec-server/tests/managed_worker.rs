@@ -355,6 +355,24 @@ async fn exercise(dsn: &str) -> Result<()> {
     .await?;
     db.execute("DELETE FROM postvec.jobs WHERE pk_value='999'")
         .await?;
+    // Off-path key types seek and match with their own operators, the ones
+    // ORDER BY and the key index use: citext outside the search path, bare and
+    // under two domains, over two batches (as text, A C E ... sorts before
+    // b d f ...).
+    db.execute("CREATE SCHEMA cx;CREATE EXTENSION citext SCHEMA cx;
+        CREATE DOMAIN cx.d1 AS cx.citext;CREATE DOMAIN cx.d2 AS cx.d1;
+        CREATE TABLE ckeys(id cx.citext COLLATE \"C\" PRIMARY KEY,body text);
+        CREATE TABLE dkeys(id cx.d2 COLLATE \"C\" PRIMARY KEY,body text);
+        INSERT INTO ckeys SELECT CASE WHEN g%2=1 THEN upper(chr(96+g)) ELSE chr(96+g) END,'key '||g FROM generate_series(1,16) g;
+        INSERT INTO dkeys SELECT id,body FROM ckeys;
+        SELECT postvec.enable('ckeys','body','fixture',backfill_mode=>'cursor');
+        SELECT postvec.enable('dkeys','body','fixture',backfill_mode=>'cursor')").await?;
+    wait(
+        &mut db,
+        "SELECT (SELECT bool_and(body_semantic IS NOT NULL) FROM ckeys)
+            AND (SELECT bool_and(body_semantic IS NOT NULL) FROM dkeys)",
+    )
+    .await?;
     // A key written under another DateStyle still names its own row.
     db.execute("CREATE TABLE dated(id date PRIMARY KEY,body text);INSERT INTO dated VALUES('2026-02-03','feb'),('2026-03-02','mar');SELECT postvec.enable('dated','body','fixture')").await?;
     wait(

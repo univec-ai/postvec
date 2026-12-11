@@ -1460,7 +1460,20 @@ fn relevance_scores(
 /// and live writes always leave some queue), but its ranking covers only
 /// the rows embedded so far: say so once per arm.
 fn warn_incomplete_arm(entry: &RegistryEntry) {
-    let reason = if entry.backfill_mode == "cursor" {
+    if let Some(reason) = incomplete_arm_reason(entry) {
+        warning!(
+            "postvec: compare(): model {:?} is not fully embedded ({reason}); its results \
+             cover only the rows embedded so far",
+            entry.model
+        );
+    }
+}
+
+/// Why an arm may be missing vectors: a running fill, an unfinished
+/// conversion, queued jobs, or dead-lettered jobs that only an explicit
+/// retry brings back.
+fn incomplete_arm_reason(entry: &RegistryEntry) -> Option<&'static str> {
+    if entry.backfill_mode == "cursor" {
         Some("its fill is still running")
     } else if crate::api::registry::has_unfinished_migration(entry.id) {
         Some("its conversion fill or migration is unfinished")
@@ -1472,15 +1485,16 @@ fn warn_incomplete_arm(entry: &RegistryEntry) {
     .unwrap_or(false)
     {
         Some("it has queued jobs")
+    } else if Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT FROM postvec.jobs_dead WHERE registry_id = $1)",
+        &[entry.id.into()],
+    )
+    .unwrap()
+    .unwrap_or(false)
+    {
+        Some("it has dead-lettered jobs; see retry_dead_model()")
     } else {
         None
-    };
-    if let Some(reason) = reason {
-        warning!(
-            "postvec: compare(): model {:?} is not fully embedded ({reason}); its results \
-             cover only the rows embedded so far",
-            entry.model
-        );
     }
 }
 
@@ -2780,16 +2794,18 @@ mod tests {
         assert!(crate::registry::search_entry("public", "docs", "body", None).is_none());
         assert_eq!(explicit(), "2");
         Spi::run("SELECT postvec.promote('docs','body','equal-width')").unwrap();
-        // A quarantine proves nothing about the column it leaves behind.
-        crate::api::migrate::test_fixtures::assert_ab_refuses(
-            "PERFORM postvec.disable_model('docs','body','m',drop_column=>true)",
-            "cannot prove",
+        // The column a quarantine leaves behind keeps its creation comment,
+        // so the deferred drop still proves it.
+        Spi::run("SELECT postvec.disable_model('docs','body','m',drop_column=>true)").unwrap();
+        assert_eq!(
+            Spi::get_one::<i64>(
+                "SELECT count(*) FROM pg_attribute
+                  WHERE attrelid = 'docs'::regclass AND attname = 'body_semantic'
+                    AND NOT attisdropped"
+            )
+            .unwrap(),
+            Some(0)
         );
-        Spi::run(
-            "ALTER TABLE docs DROP COLUMN body_semantic;
-             SELECT postvec.disable_model('docs','body','m',drop_column=>true)",
-        )
-        .unwrap();
         assert_eq!(first(), "2");
         assert_eq!(RegistryEntry::load(challenger).unwrap().state, "active");
         Spi::run("UPDATE docs SET body='fresh' WHERE id=2").unwrap();
@@ -3157,6 +3173,41 @@ mod tests {
                   SELECT * FROM postvec.compare('docs','body',ARRAY['some query'],'m2')",
         )
         .unwrap();
+    }
+
+    /// A settled arm whose only gap is a dead-lettered job still warns: the
+    /// worker never brings that row back without an explicit retry.
+    #[pg_test]
+    fn ab_compare_warns_on_a_dead_lettered_arm() {
+        crate::api::migrate::test_fixtures::docs_enabled();
+        Spi::run("SELECT postvec.add_model('docs','body','m2','second_vec',fill=>'embed')")
+            .unwrap();
+        let id = Spi::get_one::<i64>("SELECT id FROM postvec.registry WHERE model = 'm2'")
+            .unwrap()
+            .unwrap();
+        let reason = || {
+            let entry =
+                crate::registry::search_entry("public", "docs", "body", Some("m2")).unwrap();
+            super::incomplete_arm_reason(&entry)
+        };
+        for sql in [
+            "UPDATE postvec.registry SET backfill_mode = 'done' WHERE id = $1",
+            "DELETE FROM postvec.jobs WHERE registry_id = $1",
+        ] {
+            Spi::run_with_args(sql, &[id.into()]).unwrap();
+        }
+        assert_eq!(reason(), None);
+        Spi::run_with_args(
+            "INSERT INTO postvec.jobs_dead (job_id, registry_id, pk_value, attempts, last_error)
+             VALUES (1, $1, '2', 5, 'model failed')",
+            &[id.into()],
+        )
+        .unwrap();
+        assert!(
+            reason().is_some_and(|r| r.contains("dead-lettered")),
+            "{:?}",
+            reason()
+        );
     }
 
     /// The exact installed signatures carry the pgvector iterative-scan
