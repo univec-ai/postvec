@@ -24,31 +24,31 @@ const tabs: Tab[] = [
   {
     id: "enable",
     label: "enable()",
-    title: "Declare a column semantic",
+    title: "Keep a text column in sync",
     body:
-      "Creates the shadow vector column and registers the sync. Inserts and updates queue embedding work. A background worker fills vectors after each commit.",
+      "enable() adds body_semantic to the docs table. The worker embeds new and edited text after each commit.",
     expect:
-      "The column appears at once; vectors fill in the background. Watch postvec.status() until pending_jobs reaches 0.",
+      "Repeat the count until both rows have vectors, then run the search() example.",
     href: "/docs/guides/enable",
     linkText: "Enable guide",
   },
   {
     id: "search",
     label: "search()",
-    title: "Hybrid search, one call",
+    title: "Search by keyword and meaning",
     body:
-      "Full-text and vector retrieval run together and the two rankings are fused. Typed metadata filters narrow the candidates. The primary key comes back as text, so it joins to any table.",
+      "The filter limits the search to engineering documents. Join the returned keys to docs to read the original text.",
     expect:
-      "Rows that are close in meaning rank highly, including when they share few keywords.",
+      "The query returns document 1 about changing embedding models.",
     href: "/docs/guides/search",
     linkText: "Search guide",
   },
   {
     id: "adopt",
     label: "adopt()",
-    title: "Take over existing vectors",
+    title: "Use existing vectors",
     body:
-      "Register a populated vector column with the model that produced it. Search uses a direct embedding route or a local model with a compatible converter into the stored space.",
+      "This example assumes public.legacy already has a populated embedding column. Register it with the model that produced the vectors. Search uses a direct embedding route or a local model with a compatible converter into the stored space.",
     expect: "Existing vectors are preserved. Search is available once the embedding route is configured.",
     href: "/docs/guides/adopt",
     linkText: "Adopt guide",
@@ -58,9 +58,9 @@ const tabs: Tab[] = [
     label: "migrate()",
     title: "Change models in place",
     body:
-      "Stored vectors convert directly into the new model's space, drawing on a catalogue of " +
+      "This example requires a converter to BGE-M3. The catalogue lists " +
       SITE.conversionPairs +
-      " conversion pairs. Install a compatible converter and check retrieval quality before finalizing.",
+      " conversion pairs. Check retrieval quality before finalizing.",
     expect: "The old column keeps serving search until you finalize.",
     href: "/docs/guides/migrate",
     linkText: "Migrate guide",
@@ -70,9 +70,9 @@ const tabs: Tab[] = [
     label: "compare()",
     title: "Compare a second model",
     body:
-      "compare() scores sentence-transformers-all-minilm-l6-v2 and baai-bge-base-en-v1.5 on the same queries. search() keeps reading the incumbent until promote() moves the default. Both columns stay synced after promotion.",
+      "Compare the top three results from MiniLM and BGE-base. Both models track edits to the same text. Use promote() to change the default for search().",
     expect:
-      "One row: query_index 1, overlap 1.0000, rbo 1.0000 and keys 1, 2, 5 on both arms.",
+      "Both models return documents 1, 2 and 5 in that order. Both overlap scores are 1.0000.",
     href: "/docs/guides/ab-testing",
     linkText: "A/B testing guide",
   },
@@ -204,22 +204,20 @@ onBeforeUnmount(() => {
     <header class="hero">
       <div class="wrap hero__grid">
         <div class="hero__copy">
-          <h1>Add AI search to PostgreSQL without building the pipeline.</h1>
+          <h1>Hybrid search for PostgreSQL</h1>
           <p class="subhead">
-            postvec turns a text column into searchable embeddings, keeps them
-            current as rows change and combines keyword and meaning-based
-            results in one SQL call. Local inference runs inside PostgreSQL by
-            default. When models change, UniVec converters can bridge or
-            migrate supported vectors without re-embedding the source text.
+            postvec combines keyword and semantic search in one SQL call.
+            It keeps vectors in sync with your text and lets you compare
+            embedding models on the same queries before switching.
           </p>
           <div class="hero__cta">
-            <a class="btn btn--go" :href="withBase('/docs/quickstart')">Run the quickstart</a>
-            <a class="btn" href="#sql">See the SQL</a>
+            <a class="btn btn--go" :href="withBase('/docs/quickstart')">Quick start</a>
+            <a class="btn" href="#sql">SQL examples</a>
           </div>
           <ul class="hero__proof">
             <li>Local inference inside PostgreSQL</li>
             <li>Automatic vector sync</li>
-            <li>Keyword(bm25) + semantic search</li>
+            <li>BM25 and semantic search</li>
             <li>UniVec model conversion</li>
           </ul>
           <p class="hero__fine">
@@ -466,20 +464,20 @@ onBeforeUnmount(() => {
     <!-- ============================================================ -->
     <section id="sql" class="band band--sql" aria-labelledby="sql-heading">
       <div class="wrap">
-        <h2 id="sql-heading">From text column to search results, inside PostgreSQL.</h2>
+        <h2 id="sql-heading">SQL examples</h2>
         <p class="prose">
-          Enable a column and postvec generates and keeps its embeddings up to
-          date. Search by keyword and meaning in one SQL call, adopt vectors
-          you already have and migrate supported vectors when your model
-          changes.
+          Run enable() and search() in order to try hybrid search.
+          The other examples show how to use existing vectors, change
+          models or compare their results.
         </p>
 
         <div v-if="active !== 'ab'" class="try">
           <div class="try__head">
             <p class="try__label">Local setup</p>
             <p class="try__hint">
-              One container with PostgreSQL, pgvector, postvec and the
-              bundled MiniLM model.
+              Start the container and wait for
+              <a :href="withBase('/docs/quickstart')">healthy status</a>.
+              Open psql with <code>docker exec -it postvec psql -U app -d app</code>.
             </p>
           </div>
           <PgSnippet id="docker-quickstart" />
@@ -488,12 +486,9 @@ onBeforeUnmount(() => {
           <div class="try__head">
             <p class="try__label">A/B setup</p>
             <p class="try__hint">
-              These statements need the PostgreSQL extension at 0.7.0, with
-              sentence-transformers-all-minilm-l6-v2 and baai-bge-base-en-v1.5
-              loaded and both vector columns filled. The
+              Complete steps 1 to 4 of the
               <a :href="withBase('/docs/guides/ab-testing#demo')">A/B testing guide</a>
-              has that container, the model pull and the readiness check.
-              Run it before the SQL below.
+              to load MiniLM and BGE-base and fill both vector columns.
             </p>
           </div>
         </div>
@@ -555,12 +550,11 @@ onBeforeUnmount(() => {
     <!-- ============================================================ -->
     <section class="band band--story" aria-labelledby="story-heading">
       <div class="wrap">
-        <h2 id="story-heading">Build search now. Change models later.</h2>
+        <h2 id="story-heading">Changing embedding models</h2>
         <p class="story">
-          Your embedding model will not stay the same forever. postvec brings
-          UniVec conversion into the PostgreSQL workflow so a supported model
-          change does not automatically mean rebuilding the whole vector store
-          from source text.
+          Run an <a :href="withBase('/docs/guides/ab-testing')">A/B test</a>
+          to compare search rankings for two models while the current model
+          serves application queries.
         </p>
 
         <div class="paths">
@@ -577,9 +571,7 @@ onBeforeUnmount(() => {
             <p>
               When a compatible converter is available, translate the stored
               vectors, test retrieval quality on your data, then complete the
-              migration. To keep the current model in service while you measure
-              a second one,
-              <a :href="withBase('/docs/guides/ab-testing')">run an A/B test</a>.
+              migration.
             </p>
           </div>
         </div>

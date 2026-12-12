@@ -21,12 +21,20 @@ leaves ownership with you.
 Only indexes **created by postvec** carry the extension-dependency stamp
 and are dropped at teardown. A name you chose yourself stays yours.
 
-## Modes (`index_mode` on `enable` / `adopt`)
+During an [A/B test](/docs/guides/ab-testing), select the model to index.
+
+```sql
+SELECT postvec.create_vector_index_model(
+  'public.docs', 'body', 'baai-bge-base-en-v1.5'
+);
+```
+
+## Modes (`index_mode` on `enable` / `adopt` / `add_model`)
 
 | Mode | When the index appears | Lock |
 |---|---|---|
 | `manual` (default) | On an explicit `create_vector_index()` or `CREATE INDEX CONCURRENTLY` | Selected by you |
-| `immediate` | In the `enable()` / `adopt()` transaction | Blocking `CREATE INDEX` |
+| `immediate` | In the registration transaction | Blocking `CREATE INDEX` |
 | `auto` | After the worker sees the queue drain | Blocking, **and** occupies the only worker |
 
 In the extension both non-manual modes are blocking. PostgreSQL forbids

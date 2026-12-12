@@ -5,20 +5,16 @@ description: What postvec is, where to start, and the two inference hosts.
 
 # Overview
 
-Postvec is an extension for fused hybrid search: it combines BM25 and semantic search in one SQL call and keeps vectors in sync with your text automatically. You can also use it to migrate vectors without re-embedding of text with direct conversion between embedding formats.
+postvec combines full-text (BM25) and semantic search in PostgreSQL. It keeps vectors in sync with your text and lets you compare embedding models on the same queries.
 
-Inference runs locally inside PostgreSQL or remote on [postvec-server](/docs/server/) or through hosted embedding APIs.
-
-Qualify every call: `postvec.enable(...)`, `postvec.search(...)`.
+Run inference inside PostgreSQL, on [postvec-server](/docs/server/) or through a [hosted embedding API](/docs/models/providers).
 
 | Starting point | First call |
 |---|---|
 | A text column with no vectors | [`enable()`](/docs/guides/enable) creates the shadow column and queues existing rows |
 | A column that already holds vectors | [`adopt()`](/docs/guides/adopt) registers it and keeps the stored bytes |
 | A stored model to replace | [`migrate()`](/docs/guides/migrate) converts vectors in place, or re-embeds them |
-| A second model to measure first | [`add_model()`](/docs/guides/ab-testing) keeps both columns synced. [`promote()`](/docs/guides/ab-testing) chooses which one `search()` reads |
-
-The bundled MiniLM model runs locally. A column can also use a hosted embedding API (OpenAI, Cohere, Amazon Bedrock, Gemini, Mistral, OpenRouter or UniVec). The key stays in the inference layer. [External providers](/docs/models/providers).
+| Two models to compare | [A/B testing](/docs/guides/ab-testing) uses `add_model()` to sync a second model, `compare()` to score rankings and `promote()` to change the default |
 
 ## Requirements
 
@@ -29,17 +25,10 @@ PostgreSQL 16, 17 or 18. pgvector 0.8 or newer, on the same major.
 | Host | Path |
 |---|---|
 | Container | [Quick start local](/docs/quickstart) or [both containers](/docs/quickstart-remote) |
-| Self-hosted cluster | [Packages](/docs/install/packages) or [Docker](/docs/install/docker), then [postvec setup](/docs/install/setup) |
+| Existing PostgreSQL cluster | [Install packages](/docs/install/packages), then run [postvec setup](/docs/install/setup) |
 | RDS, Aurora, Cloud SQL, Azure Flexible Server, Supabase, Neon | [Managed PostgreSQL](/docs/server/managed) |
 
-On a self-hosted cluster:
-
-1. Install [packages](/docs/install/packages) or start the [Docker image](/docs/install/docker).
-2. Run [`postvec setup`](/docs/install/setup). Expected: `postvec.models` lists MiniLM.
-3. [`enable()`](/docs/guides/enable) a text column, or [`adopt()`](/docs/guides/adopt) a populated one. Expected: a registry id. The shadow column stays NULL until the worker writes it.
-4. Wait until `pending_jobs = 0` in [`status()`](/docs/guides/status).
-5. [Build an ANN index](/docs/guides/indexes). `index_mode` defaults to `manual`.
-6. [Search](/docs/guides/search). Hybrid by default.
+After setup, [enable a column](/docs/guides/enable), check [embedding progress](/docs/guides/status) and run a [search](/docs/guides/search). For larger tables, [build a vector index](/docs/guides/indexes).
 
 ## Inference hosts
 
@@ -57,7 +46,6 @@ SQL, the job queue and the sync behaviour are identical in both modes. Use postv
 
 | Feature | Guide |
 |---|---|
-| A second embedding model on one column | [A/B testing](/docs/guides/ab-testing), in postvec 0.7.0 |
 | Recursive chunking for long documents | [Chunking](/docs/guides/chunking) |
 | Typed metadata filters | [Filters](/docs/guides/filters) |
 | Embedding templates over several columns | [Templates](/docs/guides/templates) |

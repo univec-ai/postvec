@@ -12,13 +12,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test executable path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join("postvec")
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_postvec")
 }
 
 /// One model, one archive and one index, plus switches for a hostile mirror.

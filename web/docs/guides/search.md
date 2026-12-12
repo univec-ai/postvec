@@ -9,8 +9,7 @@ description: Hybrid RRF search with postvec.search() and search_with_vector().
 two with Reciprocal Rank Fusion. Matching primary keys come back as
 text, so the join works on any table shape.
 
-Wait until `pending_jobs = 0` before judging ranks. A row whose vector
-is still NULL matches on the lexical (BM25) leg only.
+During an [A/B test](/docs/guides/ab-testing), `search()` and `search_with_vector()` use the primary model. [Check both vector columns](/docs/guides/ab-testing#_4-check-both-models) before comparing rankings. Rows with a NULL vector can still match by keyword.
 
 :::: code-group
 
@@ -43,7 +42,6 @@ SELECT d.id, d.body, s.rrf_score
 ::::
 
 :::: tip Expected
-Rows that mean the same thing rank above rows that merely share a word.
 `semantic_rank` / `fts_rank` are 1-based positions in each leg; either
 can be NULL if that leg missed the row. `semantic_distance` is the raw
 pgvector distance in the entry's metric (`<=>`, `<->` or `<#>`) and
@@ -53,6 +51,28 @@ first lexical-stats refresh), for thresholds and debugging. Ties on
 ::::
 
 Cast `pk_value` back to the PK type (`::bigint`, `::uuid`, ...).
+
+## Compare hybrid results
+
+After [step 4 of the A/B example](/docs/guides/ab-testing#_4-check-both-models), run the same hybrid search on each model. `search_model()` selects a model for one call. The transaction setting makes query embedding errors visible.
+
+```sql
+BEGIN;
+SET LOCAL postvec.search_degrade_to_fts = off;
+
+SELECT m.model, s.pk_value, s.semantic_rank, s.fts_rank, s.rrf_score
+  FROM (VALUES ('sentence-transformers-all-minilm-l6-v2'),
+               ('baai-bge-base-en-v1.5')) AS m(model)
+ CROSS JOIN LATERAL postvec.search_model(
+   'public.docs', 'body', m.model,
+   'subscription invoices', limit_n => 3
+ ) AS s
+ ORDER BY m.model, s.rrf_score DESC, s.pk_value;
+
+COMMIT;
+```
+
+Each model returns three rows ordered by the combined score. Document 6 matches both query terms and has a full-text rank of 1. Use `search_with_vector_model()` if the application supplies a query vector for each model.
 
 ## Arguments
 

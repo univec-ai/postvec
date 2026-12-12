@@ -5,12 +5,7 @@ description: Hybrid search in one postvec container. Pick PostgreSQL 16, 17 or 1
 
 # Quick start local
 
-A container with PostgreSQL, postvec and one local model
-([MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)).
-Inference runs inside that container.
-
-The same SQL against [postvec-server](/docs/server/) is
-[quick start remote](/docs/quickstart-remote).
+Run hybrid search in a PostgreSQL container with the bundled [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) model. For inference on a separate server, use [quick start remote](/docs/quickstart-remote).
 
 ## 1. Run the local image
 
@@ -25,23 +20,6 @@ docker inspect --format '{{.State.Health.Status}}' postvec
 ```
 
 </div>
-
-The image creates the extension in `POSTGRES_DB` on first initialization
-only.
-
-:::: info Optional
-`postvec-healthcheck` exits 0 when the worker and engine are ready.
-`postvec.embed()` returning 384-d also proves inference:
-
-```bash
-docker exec postvec postvec-healthcheck
-docker exec -i postvec psql -U app -d app -c \
-  "SELECT vector_dims(postvec.embed(
-     'the isolated image performs inference',
-     'sentence-transformers-all-minilm-l6-v2'
-   )::vector);"
-```
-::::
 
 ## 2. Enable a column and insert
 
@@ -66,41 +44,34 @@ INSERT INTO docs (body, category) VALUES
    'engineering'),
   ('the office plants need watering twice a week',
    'office');
-
-SELECT relation, pending_jobs, dead_jobs
-  FROM postvec.status();
 SQL
 ```
 
-Vectors fill **asynchronously**. After INSERT commits, wait until
-`pending_jobs = 0` and every `body_semantic` is non-NULL:
+Open psql to check the worker and run the search.
 
 ```bash
 docker exec -it postvec psql -U app -d app
 ```
 
-then (in psql):
+The worker fills the vectors after the insert commits. Repeat both queries until all three rows have vectors and both job counts are zero.
 
 ```sql
+SELECT relation, pending_jobs, dead_jobs FROM postvec.status();
+
 SELECT count(*) FILTER (WHERE body_semantic IS NOT NULL) AS filled,
        count(*) AS total
   FROM docs;
 ```
 
-:::: tip Expected
-`filled = total`, `pending_jobs = 0`, `dead_jobs = 0`. On this image
-that is usually a second or two.
-::::
-
 ## 3. Index and search
 
-Index (one-time):
+Create a vector index for the column.
 
 ```sql
 SELECT postvec.create_vector_index('public.docs', 'body');
 ```
 
-Search:
+Rank the documents by their combined semantic and full-text scores.
 
 ```sql
 SELECT d.id, d.body,
@@ -108,21 +79,22 @@ SELECT d.id, d.body,
        s.semantic_rank, s.fts_rank
   FROM postvec.search(
          'public.docs', 'body',
-         'switching AI models without redoing the work'
+         'embedding model migration'
        ) AS s
   JOIN public.docs AS d ON d.id = s.pk_value::bigint
  ORDER BY s.rrf_score DESC;
 ```
 
 :::: tip Expected
-The engineering row ranks highly despite almost no keyword overlap.
-`status().has_vector_index` is true.
+The engineering document (id 2) ranks first in both semantic and full-text search. The worker reports `has_vector_index = true` in `postvec.status()`.
 ::::
 
 ## 4. Remove the container
 
+Exit psql with `\q`, then remove the container and its volume.
+
 ```bash
-docker rm -f postvec
+docker rm -f -v postvec
 ```
 
 An existing cluster uses [packages](/docs/install/packages) then

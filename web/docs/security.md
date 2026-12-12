@@ -88,8 +88,7 @@ purge and the shared chunk trigger functions run as `SECURITY DEFINER`.
 They only accept a firing table that is the registry entry's source (or a
 partition).
 
-`embed` / `convert` / `refresh_models` are revoked from PUBLIC. `search`
-remains granted to PUBLIC.
+`search()` is available to PUBLIC. `embed()`, `convert()`, `refresh_models()` and `compare()` need explicit [grants](/docs/reference/sql#grants).
 
 ## Host writes
 

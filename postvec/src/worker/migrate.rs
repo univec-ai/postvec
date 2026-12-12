@@ -3190,6 +3190,23 @@ mod tests {
         assert!(mid.is_some(), "clean column migrates");
     }
 
+    #[pg_test]
+    fn migrate_preserves_user_attribute_options_until_reset() {
+        docs_adopted("");
+        Spi::run("ALTER TABLE docs ALTER COLUMN embedding SET (n_distinct = 5)").unwrap();
+        let err = std::panic::catch_unwind(|| {
+            Spi::get_one::<i64>("SELECT postvec.migrate('docs','body','m2')").ok();
+        });
+        assert!(err.is_err(), "a user option must block the column swap");
+        Spi::run("ALTER TABLE docs ALTER COLUMN embedding RESET (n_distinct)").unwrap();
+        // Recent PostgreSQL minors retain the internal pg_attver option.
+        let mid = Spi::get_one::<i64>("SELECT postvec.migrate('docs','body','m2')").unwrap();
+        assert!(
+            mid.is_some(),
+            "a column with only internal options migrates"
+        );
+    }
+
     /// A dependent view is allowed while the conversion runs, blocks finalize
     /// with its exact name, survives the refused call, and finalize succeeds
     /// on retry after the view is dropped.

@@ -5,7 +5,7 @@ description: Health signals from status() and stats().
 
 # Status and health
 
-`status()` is per enabled column. `stats()` is the worker process.
+`status()` returns one row per registry entry, including disabled entries. `stats()` reports totals for the worker.
 Host-side checks: [status (CLI)](/docs/guides/status-cli) (`postvec
 doctor`).
 
@@ -15,7 +15,7 @@ stalled migration.
 ## `status()` - per entry
 
 ```sql
-SELECT relation, model, dim, state,
+SELECT registry_id, relation, source_column, model, dim, state, backfill_mode,
        pending_jobs, dead_jobs,
        has_vector_index, index_error,
        worker_last_beat, last_error,
@@ -26,10 +26,11 @@ SELECT relation, model, dim, state,
 
 | Check | Field |
 |---|---|
-| Backfill done | `pending_jobs = 0` (and refresh/embed = 0 if chunked) |
+| Queue drained | `pending_jobs = 0` and `dead_jobs = 0` |
+| Cursor scan complete | `backfill_mode = done`. [Check vector coverage](/docs/guides/ab-testing#_4-check-both-models) before comparing models |
 | Failures | `dead_jobs`, `last_error` |
 | Worker alive | `worker_alive` |
-| Search will be fast | `has_vector_index` |
+| Vector index present | `has_vector_index` |
 | Automatic index build paused after failure | `index_error` |
 | BM25 corpus stats | `lexical_docs`, `lexical_stats_age_seconds`, `lexical_error` |
 | Quarantined entry | `state` (source/vector/template column vanished) |

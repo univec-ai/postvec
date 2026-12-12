@@ -5,48 +5,23 @@ description: Coordinating package files, PostgreSQL restart and ALTER EXTENSION 
 
 # Upgrade
 
-Two lifecycles share one maintenance window:
-
-1. New files (`postvec.so`, control, upgrade SQL).
-2. `ALTER EXTENSION postvec UPDATE` in **every** database that has it.
-
-Do both in that order. Replacing the library alone parks the worker
-until the SQL catches up.
-
-Model bytes are separate: `postvec model upgrade NAME...` replaces them in
-place, preserves each model's activation state, and `--all` skips
-withdrawn roots. `model pull` never replaces an installed name.
-
-The filenames are for the current release. Download them from
-[Release artifacts](/download) first.
+Back up the database and pause application traffic. Install the matching CLI and extension [packages](/download), restart PostgreSQL and update the extension in each database that uses it. The worker pauses until the SQL and library versions match.
 
 <PgSnippet id="upgrade-packages" />
 
-Repeat `ALTER EXTENSION` for each database in `postvec.database`.
+The example updates `app`. Repeat the SQL update and health check for each database before resuming traffic.
 
-## Maintenance window
-
-Between restart and `ALTER EXTENSION` the worker **pauses**: no jobs, no
-heartbeat. Worker transactions therefore cannot run against mismatched
-SQL. Application backends can still load the new library against old
-SQL, so application traffic should stay paused until every database is
-updated.
-
-Upgrade the packages, restart, then run `ALTER EXTENSION`.
+To update the models separately, use `postvec model upgrade NAME...`. It preserves each model's activation state. The `--all` option skips withdrawn models.
 
 ## Containers
 
-Pull the new image, then on the **existing** volume:
+For the same PostgreSQL major, start the new image with the existing volume. Run the update in each database, then run `postvec-healthcheck`.
 
 ```sql
 ALTER EXTENSION postvec UPDATE;
 ```
 
-Init scripts apply only on first initialization of an empty volume.
-Run `ALTER EXTENSION` and `postvec-healthcheck` afterward.
-
-A PostgreSQL major change requires `pg_upgrade` or dump/restore;
-changing only the image tag against the same volume is unsupported.
+A PostgreSQL major change requires `pg_upgrade` or dump and restore.
 
 ## Inference nodes
 
@@ -59,14 +34,11 @@ version of every member, which names a node that was skipped.
 
 ## Rollback
 
-PostgreSQL has no general extension downgrade. Restore the pre-upgrade
-backup, or follow the release's rollback note if it has one.
+Restore the pre-upgrade backup or follow the release's rollback instructions.
 
 ## 0.6.0 to 0.7.0
 
-The 0.7.0 update script adds A/B testing on the PostgreSQL extension: `add_model`, `promote`, `compare` and the `_model` variants of search, index, retry and disable. The extension package depends on `postvec-cli` from the same release. The commands above install that CLI package and the extension package together, then restart. Run `ALTER EXTENSION postvec UPDATE` in every database that has the extension.
-
-Until that update, `postvec.version()` can read `0.7.0` while the installed SQL is still 0.6.0 and `add_model` is absent. After it, both versions are `0.7.0`:
+The update adds [A/B testing](/docs/guides/ab-testing) to the PostgreSQL extension. Check that both columns return `0.7.0` before using `add_model()`, `compare()` or `promote()`.
 
 ```sql
 SELECT postvec.version() AS binary,
@@ -75,13 +47,35 @@ SELECT postvec.version() AS binary,
  WHERE extname = 'postvec';
 ```
 
-[A/B testing](/docs/guides/ab-testing#install) shows the 0.7.0-1 image and a short demo. `add_model`, `promote` and `compare` are extension-only.
+Existing vector columns keep their original comments. See [column ownership](/docs/reference/sql#column-ownership) before removing a column or finishing a migration started on 0.6.0.
 
-## Version alignment
+### Check existing columns
 
-:::: danger Shipped upgrades require matching library and SQL changes
-Same-version SQL changes on an unreleased tree are a special case for
-developers. On a shipped version, missing `postvec--X--Y.sql` plus
-`ALTER EXTENSION` means the worker remains paused and application calls
-are undefined.
-::::
+Earlier cursor scans could skip rows with integer, numeric, floating-point, date or time keys and key types outside `pg_catalog`. An in-place update restarts unfinished scans for synced, unchunked entries with zero dead jobs. After a direct restore or a completed scan, check for missing vectors. Replace the table and column names with yours.
+
+```sql
+SELECT count(*) AS missing
+  FROM public.docs
+ WHERE body IS NOT NULL AND body_semantic IS NULL;
+```
+
+If gaps remain after the queue drains, resolve [dead jobs](/docs/guides/retry) first. For a synced column, an administrator can restart the scan for missing vectors. Check the returned model and [monitor progress](/docs/guides/status).
+
+```sql
+UPDATE postvec.registry
+   SET backfill_mode = 'cursor', backfill_watermark = NULL
+ WHERE table_schema = 'public' AND table_name = 'docs'
+   AND source_column = 'body' AND vector_column = 'body_semantic'
+   AND state = 'active' AND trigger_mode <> 'none' AND chunking = 'none'
+RETURNING id, model;
+```
+
+For observed columns, a scan embeds every missing row. For chunked entries, refresh only documents missing chunks. Run the coverage check on managed installations as well.
+
+### Check older key triggers
+
+Existing registrations retain their original triggers. For composite keys, changing only a key's spelling (such as `1.0` to `1.00`) can leave jobs referencing the earlier spelling. For keys with operators outside `pg_catalog`, include the operator schema in `search_path` for statement triggers.
+
+If restore fails on `postvec_pk_<id>`, recreate the trigger from the archive with the key type's schema on the search path. Requeue any rows written while the trigger was missing. `add_model()` and `promote()` require working sync triggers.
+
+To replace older triggers on a single synced entry, drain the queue, record trigger settings, disable sync with `disable()` and [adopt the existing column](/docs/guides/adopt) again. Disabling clears queued work. Restore any custom trigger modes and refresh stale rows separately. With several active models, retire the affected model and add it again in a new column with `fill => 'embed'` to refresh every row.

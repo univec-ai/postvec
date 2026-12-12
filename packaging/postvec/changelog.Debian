@@ -1,5 +1,17 @@
 postvec (${POSTVEC_VERSION}-${PACKAGE_RELEASE}) unstable; urgency=medium
 
+  * Compare embedding models on one text column with add_model() and
+    compare(). Switch the default with promote() while both stay in sync.
+  * Fix cursor backfills for non-text keys and preserve the full-text
+    index when retiring a model.
+  * Check vector column ownership before removal or migration.
+  * Allow model migrations on PostgreSQL versions that store the internal
+    pg_attver column option. Keep checking user-defined options.
+
+ -- ${MAINTAINER}  Sat, 12 Dec 2026 14:56:28 +0000
+
+postvec (0.6.0-1) unstable; urgency=medium
+
   * input normalization for converter models
   * engine fixes / backports: embedding models tokenization settings
     respecting configured values for sequence_len

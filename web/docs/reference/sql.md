@@ -45,8 +45,7 @@ rule applies to the optional `labels` relation in `compare()`.
 | `start_worker()` | `bool`; superuser. Starts this database's worker without `shared_preload_libraries`; false if one is running. A crash restarts it; a server restart re-creates it only through the preload path |
 | `version()` / `build_info()` | `text` / `jsonb` |
 
-`add_model()`, `promote()`, `compare()` and the model-specific functions below are extension-only, from postvec 0.7.0. See [A/B testing](/docs/guides/ab-testing) for the install, the fill choice and a runnable demo.
-`compare()` requires an explicit EXECUTE grant and permission to execute `search()`. Omit `labels` and the recall and nDCG columns are null. Overlap@k and rank-biased overlap still return. `promote()` sets `is_primary` on the named model, which is what `search()` and `search_with_vector()` read.
+[A/B testing](/docs/guides/ab-testing) requires the PostgreSQL extension at version 0.7.0 or later. `search()` and `search_with_vector()` use the entry marked `is_primary`. When several models share a column, use the model-specific calls to build an index, retry jobs or disable one model.
 
 | Model-specific extension function | Returns |
 |---|---|
@@ -64,6 +63,29 @@ Guides: [enable](/docs/guides/enable), [adopt](/docs/guides/adopt),
 [filters](/docs/guides/filters), [templates](/docs/guides/templates),
 [chunking](/docs/guides/chunking), [A/B testing](/docs/guides/ab-testing), [migrate](/docs/guides/migrate),
 [indexes](/docs/guides/indexes), [retry](/docs/guides/retry).
+
+## Scoring and labels
+
+`compare()` runs semantic search on rows visible to the caller. Supply 1 to 128 queries in a one-dimensional array (up to 1 MiB total) and a `limit_n` of 1 to 100. Model A defaults to the primary. Each result includes the one-based `query_index`, query text and ranked keys `pks_a` and `pks_b`. A query embedding error stops the comparison.
+
+| Score | Calculation |
+|---|---|
+| `overlap_at_k` | Shared keys divided by `limit_n`. Short lists can score below 1 even when identical. |
+| `rbo_at_k` | Mean overlap through each depth of the longer list, weighted by `0.9^(depth - 1)`. Two empty lists score 0. |
+| `recall_at_k_a`, `recall_at_k_b` | Retrieved positive labels divided by all positive labels for that query |
+| `ndcg_at_k_a`, `ndcg_at_k_b` | Sum of `grade / log2(rank + 1)` divided by the best possible sum at the same limit |
+
+Pass a [label table](/docs/guides/ab-testing#_6-score-relevance-optional) with one row per `(query_index, pk_value)`. For a single-column B-tree primary key, use its type or a compatible type. For composite keys, use the exact `text` returned by `search()`. Text and varchar labels always match the rendered key, including case.
+
+The optional `grade` defaults to 1 and accepts whole numbers from 0 to 2147483647. Unlabelled keys score zero. Recall and nDCG are NULL for queries without positive labels. With filters or row-level security, limit labels to the same documents as the search. Every visible positive label for that query counts toward the denominator.
+
+## Column ownership
+
+The worker writes to the registered vector column by name. Keep that name assigned to the same column while sync is active.
+
+postvec marks each vector column it creates with a comment. `drop_column => true` removes the column and registry row together after checking that exact comment. For adopted columns, columns created before 0.7.0 or a restore from `pg_dump --no-comments`, review the two statements in the error. The first disables sync and the second drops the column. `uninstall(drop_columns => true)` retains unmarked columns and prints the manual drop statement.
+
+`migrate()` marks the source column of an adopted or older entry. Save any existing comment first. `migration_finalize()` checks the source and target markers before the swap. `migration_abort()` checks the source before resuming sync and disables the entry if the column is gone. If a marker moved, restore the column name shown in the error. For a migration started before 0.7.0, verify the column identity before applying the suggested `COMMENT ON COLUMN` statement. It replaces the existing comment.
 
 ## Option values
 
@@ -92,6 +114,16 @@ The extension is an untrusted cdylib; `CREATE EXTENSION` needs superuser.
 | Roles with EXECUTE on the corresponding search function | `search_model`, `search_with_vector_model` |
 | Revoked from PUBLIC | `compare`, `embed`, `convert`, `refresh_models` |
 | Superuser only | `uninstall`, `start_worker` |
+
+For a role that can already search the table, grant access to `compare()` as follows. Replace `analyst` with the role name. The role also needs permission to read any label table it uses.
+
+```sql
+GRANT EXECUTE ON FUNCTION postvec.compare(
+  text, text, text[], text, text, integer, jsonb, regclass
+) TO analyst;
+```
+
+`promote()` also requires `UPDATE (is_primary)` on `postvec.registry`. This grant covers **all registry rows**. A database administrator can run the promotion directly or grant that permission to a trusted table owner.
 
 Non-owner DML on an enabled table needs `USAGE` on schema `postvec` and a
 column-scoped `INSERT (registry_id, pk_value)` on `postvec.jobs`. Those

@@ -1,6 +1,6 @@
 ---
 title: SQL functions
-description: The postvec call surface, grouped by task, with the grants each call needs.
+description: SQL functions by task and the permissions each function requires.
 ---
 
 # SQL functions
@@ -30,12 +30,11 @@ defaults are in the [SQL reference](/docs/reference/sql).
 | [`set_format(relation, column_name, format)`](/docs/guides/templates) | Replaces the embedding template and refreshes the entry in one transaction |
 | [`add_model(relation, column_name, model, vector_column, fill, ...)`](/docs/guides/ab-testing) | Adds a second synced model on the same column. `fill => 'convert'` translates existing vectors. `fill => 'embed'` re-embeds the text |
 | [`promote(relation, column_name, model)`](/docs/guides/ab-testing) | Moves `is_primary` to that model. `search()` and `search_with_vector()` follow it |
-| [`disable(relation, column_name, ...)`](/docs/install/uninstall) | Removes the objects the entry owns and marks its registry row `state = 'disabled'` |
+| [`disable(relation, column_name, ...)`](/docs/install/uninstall) | Stops sync and keeps the vectors by default |
 | [`disable_model(relation, column_name, model, ...)`](/docs/guides/ab-testing) | Same teardown for one model. The primary stays until you promote another model |
-| [`uninstall(...)`](/docs/install/uninstall) | Tears down every entry and marks each registry row `state = 'disabled'`; tables and vectors stay unless the destructive flags are set |
+| [`uninstall(...)`](/docs/install/uninstall) | Stops sync for all entries and keeps tables and vectors by default |
 
-A disabled row stays in `postvec.registry`. A later `enable()` or `adopt()` on
-that column clears it and registers a new row.
+By default, disabling an entry keeps the vector column and marks the registry row disabled. Dropping a [postvec-owned column](/docs/reference/sql#column-ownership) removes its registry row.
 
 ## Search
 
@@ -78,7 +77,7 @@ pool (`candidates`) and chunk collapse are documented in
 
 `enable`, `adopt`, `add_model`, `promote`, `disable`, `disable_model`, `set_format`, `migrate`, `create_vector_index`,
 `create_vector_index_model`, `retry_dead`, `retry_dead_model` and `refresh_lexical_stats` need the table owner or a superuser.
-`compare` is revoked from PUBLIC.
+See [grants for comparison and promotion](/docs/reference/sql#grants).
 `uninstall()` and `start_worker()` are superuser only. `search()`, `search_model()`,
 `search_with_vector()`, `search_with_vector_model()`, `status()`, `stats()` and `version()` are executable by
 PUBLIC. `embed`, `convert` and `refresh_models` are revoked from PUBLIC.

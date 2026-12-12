@@ -97,6 +97,19 @@ export const SNIPPETS: Record<string, SnippetDef> = {
       ].join("\n"),
   },
 
+  "docker-ab": {
+    lang: "bash",
+    render: (t) =>
+      [
+        "docker run -d --name postvec-ab \\",
+        "  -e POSTGRES_PASSWORD=demo \\",
+        "  -e POSTGRES_USER=app \\",
+        "  -e POSTGRES_DB=app \\",
+        "  -e POSTVEC_EMBEDDED_MODELS=sentence-transformers-all-minilm-l6-v2,baai-bge-base-en-v1.5 \\",
+        `  ${t.imageLocal}`,
+      ].join("\n"),
+  },
+
   "docker-quickstart-remote": {
     lang: "bash",
     render: (t) =>

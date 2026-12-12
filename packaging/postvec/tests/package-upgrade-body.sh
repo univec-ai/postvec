@@ -130,6 +130,30 @@ jobs_before="$(sql "SELECT count(*) FROM postvec.jobs")"
 sql "INSERT INTO notes (body) VALUES ('written after the upgrade')"
 [[ "$(sql "SELECT count(*) FROM postvec.jobs")" -gt "${jobs_before}" ]] \
     && ok "the generated trigger still enqueues" || die "an insert after the upgrade enqueued nothing"
+# Exercise the upgraded registration before a worker can claim the new fill.
+# This cluster has a model catalogue but no inference server.
+step "add and retire a second model on the upgraded column"
+as_pg "${PG_BIN}/psql -h ${SOCKET_DIR} -d postgres -qAX -v ON_ERROR_STOP=1" >/tmp/ab.log 2>&1 <<'SQL' \
+    || die "A/B upgrade smoke failed: $(tail -5 /tmp/ab.log)"
+BEGIN;
+INSERT INTO postvec.models (name, model_type, target_model, target_dim, raw)
+VALUES ('second', 'embed', 'second', 4, '{}'::jsonb);
+SELECT postvec.add_model('public.notes', 'body', 'second', 'body_second', fill => 'embed');
+SELECT 'postvec.compare(text,text,text[],text,text,integer,jsonb,regclass)'::regprocedure;
+SELECT postvec.promote('public.notes', 'body', 'm');
+SELECT postvec.disable_model('public.notes', 'body', 'second', drop_column => true);
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM postvec.registry) <> 1
+       OR NOT EXISTS (SELECT FROM postvec.registry WHERE model = 'm' AND is_primary)
+       OR EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'public.notes'::regclass
+                    AND attname = 'body_second' AND NOT attisdropped) THEN
+        RAISE EXCEPTION 'expected only the original model and vector column';
+    END IF;
+END $$;
+COMMIT;
+SQL
+ok "the original model remains primary after retiring the second model"
 version="$(postvec --version 2>&1 || true)"
 [[ "${version}" == *"${NEW_VERSION}"* ]] \
     && ok "postvec --version reports ${NEW_VERSION}" || bad "postvec --version said: ${version}"

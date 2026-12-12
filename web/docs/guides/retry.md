@@ -6,7 +6,7 @@ description: Dead-letter inspection and re-drive with retry_dead().
 # Retry dead jobs
 
 Permanent failures and exhausted retries land in `postvec.jobs_dead`.
-Read `last_error`, fix the cause, then re-drive with `retry_dead()`.
+Read `last_error`, fix the cause and retry the jobs. During an [A/B test](/docs/guides/ab-testing), select the model with `postvec.retry_dead_model('public.docs', 'body', 'baai-bge-base-en-v1.5')`.
 
 <figure class="pvd">
 <svg viewBox="0 0 656 300" role="img" aria-labelledby="pvd-jobs-title pvd-jobs-desc">
@@ -67,7 +67,7 @@ Read `last_error`, fix the cause, then re-drive with `retry_dead()`.
 </figure>
 
 ```sql
-SELECT dead_id, pk_value, last_error
+SELECT registry_id, dead_id, pk_value, last_error
   FROM postvec.jobs_dead;
 ```
 

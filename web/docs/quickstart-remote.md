@@ -75,42 +75,34 @@ INSERT INTO docs (body, category) VALUES
    'engineering'),
   ('the office plants need watering twice a week',
    'office');
-
-SELECT relation, pending_jobs, dead_jobs
-  FROM postvec.status();
 SQL
 ```
 
-Vectors fill **asynchronously** on postvec-server. After INSERT
-commits, wait until `pending_jobs = 0` and every `body_semantic` is
-non-NULL:
+Open psql to check the worker and run the search.
 
 ```bash
 docker exec -it postvec psql -U app -d app
 ```
 
-then (in psql):
+The worker fills the vectors after the insert commits. Repeat both queries until all three rows have vectors and both job counts are zero.
 
 ```sql
+SELECT relation, pending_jobs, dead_jobs FROM postvec.status();
+
 SELECT count(*) FILTER (WHERE body_semantic IS NOT NULL) AS filled,
        count(*) AS total
   FROM docs;
 ```
 
-:::: tip Expected
-`filled = total`, `pending_jobs = 0`, `dead_jobs = 0`. MiniLM on the
-server is usually a second or two.
-::::
-
 ## 3. Index and search
 
-Index (one-time):
+Create a vector index for the column.
 
 ```sql
 SELECT postvec.create_vector_index('public.docs', 'body');
 ```
 
-Search:
+Rank the documents by their combined semantic and full-text scores.
 
 ```sql
 SELECT d.id, d.body,
@@ -118,22 +110,22 @@ SELECT d.id, d.body,
        s.semantic_rank, s.fts_rank
   FROM postvec.search(
          'public.docs', 'body',
-         'switching AI models without redoing the work'
+         'embedding model migration'
        ) AS s
   JOIN public.docs AS d ON d.id = s.pk_value::bigint
  ORDER BY s.rrf_score DESC;
 ```
 
 :::: tip Expected
-The engineering row ranks highly despite almost no keyword overlap.
-`status().has_vector_index` is true. `postvec.models` lists MiniLM from
-the server's `/config`.
+The engineering document (id 2) ranks first in both semantic and full-text search. The worker reports `has_vector_index = true` in `postvec.status()`.
 ::::
 
 ## 4. Remove the containers
 
+Exit psql with `\q` and run these commands in the shell.
+
 ```bash
-docker rm -f postvec postvec-server
+docker rm -f -v postvec postvec-server
 docker network rm postvec
 ```
 

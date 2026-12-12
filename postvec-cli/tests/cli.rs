@@ -1,17 +1,10 @@
 //! End-to-end tests of the real binary: argument validation, exit codes and output, before anything touches a cluster.
 //! A live PostgreSQL cluster is a separate suite.
 
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
-fn binary() -> PathBuf {
-    // The test binary lives next to the executable under test.
-    let mut path = std::env::current_exe().expect("test executable path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join("postvec")
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_postvec")
 }
 
 fn run(args: &[&str]) -> Output {

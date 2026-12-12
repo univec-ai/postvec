@@ -366,7 +366,9 @@ BEGIN
         WHERE attr.attrelid IN (SELECT target UNION SELECT relid FROM pg_partition_tree(target))
           AND attr.attname=r.vector_column AND NOT attr.attisdropped LOOP
         IF a.attnotnull OR a.atthasdef OR a.attgenerated<>'' OR a.attidentity<>'' OR a.attacl IS NOT NULL
-           OR coalesce(a.attstattarget,-1)<>-1 OR a.attstorage<>a.typstorage OR a.attcompression<>'' OR a.attoptions IS NOT NULL
+           OR coalesce(a.attstattarget,-1)<>-1 OR a.attstorage<>a.typstorage OR a.attcompression<>''
+           -- PostgreSQL supplies pg_attver on the replacement column.
+           OR EXISTS (SELECT FROM pg_catalog.pg_options_to_table(a.attoptions) WHERE option_name <> 'pg_attver')
            OR col_description(a.attrelid,a.attnum) IS NOT NULL
            OR EXISTS(SELECT FROM pg_constraint WHERE conrelid=a.attrelid AND a.attnum=ANY(conkey))
            OR EXISTS(SELECT FROM pg_seclabel WHERE classoid='pg_class'::regclass AND objoid=a.attrelid AND objsubid=a.attnum)

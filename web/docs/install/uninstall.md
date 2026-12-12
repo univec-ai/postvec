@@ -5,11 +5,7 @@ description: Database teardown, chunk destinations and host cleanup for PostgreS
 
 # Uninstall
 
-How far removal goes depends on the required end state. Preview first
-with `--dry-run`. The CLI runs `postvec.uninstall(...)` and then
-`DROP EXTENSION postvec` without `CASCADE` in one transaction. A
-SQL-only teardown runs `postvec.uninstall(...)` first and drops the
-extension afterwards.
+Use `--dry-run` to preview the objects that the command will remove.
 
 | Goal | Command |
 |---|---|
@@ -38,12 +34,9 @@ from the CLI-owned config.
 | | Models under `/opt/postvec`; `--purge` removes the ones postvec installed |
 | | [Provider connector files](/docs/models/providers) and their keys |
 
-`--drop-columns` drops the shadow vector columns **and**, for chunked
-entries, the managed chunk destination tables and views. Each
-destination goes only after its ownership marker proves postvec created
-it. `--keep-destinations` restricts the command to the shadow columns
-and leaves the destinations as ordinary frozen tables. While the
-extension is still installed, drop one of those tables in SQL:
+`--drop-columns` checks the [ownership comment](/docs/reference/sql#column-ownership) on each shadow column. It keeps unmarked columns, including those created before 0.7.0, and prints the SQL for manual removal.
+
+For chunked entries the command also removes verified destination tables and views. Use `--keep-destinations` to retain them as frozen tables. To remove an individual destination before uninstalling, run the following SQL.
 
 ```sql
 SELECT postvec.disable('public.articles', 'body', drop_destination => true);

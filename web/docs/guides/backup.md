@@ -11,6 +11,8 @@ triggers dump as ordinary database objects. A chunked destination, its
 identity sequence, join view, ownership-marker comments, RLS policy
 and triggers dump normally.
 
+Keep column comments in the dump. postvec uses them to verify [column ownership](/docs/reference/sql#column-ownership). For a 0.6.0 archive, also check [cursor fills and key triggers](/docs/install/upgrade#check-existing-columns).
+
 Caches rebuilt after restore:
 
 - [BM25](/docs/guides/bm25) corpus statistics (`lexical_stats`, `lexical_df`): the worker rebuilds

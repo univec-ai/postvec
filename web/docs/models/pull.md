@@ -13,11 +13,6 @@ loads it and keeps it enabled across restarts.
 
 <PgSnippet id="model-pull" />
 
-:::: warning `pull` installs the model deactivated
-The installed descriptor is written `enabled: false`. `model activate`
-loads it and keeps it enabled across restarts.
-::::
-
 :::: tip Expected
 The plan lists the requested model, engine dependencies, download size, peak
 disk and licences, and ends by naming the `model activate` command. After

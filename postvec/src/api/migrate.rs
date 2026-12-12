@@ -275,6 +275,8 @@ fn entry_swap_hazards(
 fn inspect_column_swap_relation(rel_oid: pg_sys::Oid, column: &str) -> ColumnSwapHazards {
     let mut lossy: Vec<String> = Vec::new();
 
+    // PostgreSQL records pg_attver on new columns. Only user options need
+    // to survive the swap. Keep this check in sync with managed/lifecycle.sql.
     // pg_attribute facts (attstattarget: -1 on PG16, NULL on 17+ mean default):
     // (attnum, not_null, generated, identity, has_acl, custom_stats,
     //  custom_storage, compression, has_options).
@@ -290,7 +292,8 @@ fn inspect_column_swap_relation(rel_oid: pg_sys::Oid, column: &str) -> ColumnSwa
                             (a.attstattarget IS NOT NULL AND a.attstattarget <> -1),
                             a.attstorage <> t.typstorage,
                             a.attcompression::text,
-                            a.attoptions IS NOT NULL
+                            EXISTS (SELECT FROM pg_catalog.pg_options_to_table(a.attoptions)
+                                     WHERE option_name <> 'pg_attver')
                        FROM pg_attribute a
                        JOIN pg_type t ON t.oid = a.atttypid
                       WHERE a.attrelid = $1 AND a.attname = $2

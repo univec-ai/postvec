@@ -48,8 +48,7 @@ route: the space had no direct route yet, or `--prefer` puts it first.
 
 ## Direct and bridged embedding
 
-When `model => 'some-name'` is supplied to `enable()`, `adopt()` or
-`search()`, resolution uses:
+For `enable()`, `adopt()` and `add_model()`, postvec resolves the model in this order:
 
 1. A served embed route with that exact name, else the preferred route
    of that space, or
@@ -122,11 +121,9 @@ descriptors, but performs no engine load and no SQL refresh.
 ## Bundled model
 
 The extras package and the local image ship `sentence-transformers-all-minilm-l6-v2`
-(384-d). It is package-owned, so `model rm` leaves it in place. A second
-embedder, pulled and activated the same way, is what
-[`add_model()`](/docs/guides/ab-testing) compares against that column.
-When `postvec.embedded_models` lists models, include the new name. The
-engine loads the names on that list.
+(384-d). It is package-owned, so `model rm` leaves it in place.
+
+For an [A/B test](/docs/guides/ab-testing), pull and activate a second model. If `postvec.embedded_models` lists individual models, include both names. Use `add_model()` to sync the second column and `compare()` to score the rankings.
 
 ## Model revisions
 

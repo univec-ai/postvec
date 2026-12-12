@@ -112,9 +112,7 @@ SELECT postvec.disable('public.docs', 'body');
 SELECT postvec.disable('public.docs', 'body', drop_column => true);
 ```
 
-`drop_column` applies only to a shadow column postvec created; an adopted
-column stays. Chunk destinations are a separate flag; see
-[chunking](/docs/guides/chunking).
+`drop_column` removes the registry row and the vector column when the column carries its original [ownership comment](/docs/reference/sql#column-ownership). For multiple models, select one with [`disable_model()`](/docs/guides/ab-testing). For a [chunk destination](/docs/guides/chunking), use `drop_destination`.
 
 ## Requirements
 
