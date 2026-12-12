@@ -204,7 +204,7 @@ onBeforeUnmount(() => {
     <header class="hero">
       <div class="wrap hero__grid">
         <div class="hero__copy">
-          <h1>Hybrid search for PostgreSQL</h1>
+          <h1>Add AI search to PostgreSQL without building the pipeline.</h1>
           <p class="subhead">
             postvec combines keyword and semantic search in one SQL call.
             It keeps vectors in sync with your text and lets you compare
