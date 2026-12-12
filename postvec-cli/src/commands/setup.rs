@@ -1033,7 +1033,7 @@ async fn smoke_check(
     for database in databases {
         output.progress(&format!(
             "postvec: waiting for the worker in {database} (up to {})",
-            humantime::format_duration(deadline)
+            awhile::format_duration(deadline)
         ));
         wait_for_worker(context, database, deadline).await?;
     }
@@ -1136,7 +1136,7 @@ async fn wait_for_worker(context: &mut Context, database: &str, deadline: Durati
     }
     Err(CliError::apply(format!(
         "no advancing worker heartbeat in {database:?} within {}",
-        humantime::format_duration(deadline)
+        awhile::format_duration(deadline)
     ))
     .with_fix(
         "check that postvec is preloaded and this database is in postvec.database (or run \

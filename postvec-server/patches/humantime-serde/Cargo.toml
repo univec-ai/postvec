@@ -1,0 +1,10 @@
+[package]
+name = "humantime-serde"
+version = "1.1.1"
+edition = "2021"
+publish = false
+license = "BUSL-1.1"
+description = "Use awhile's duration and timestamp adapters for nodecraft"
+
+[dependencies]
+awhile = { version = "0.9", features = ["serde"] }

@@ -274,7 +274,7 @@ impl Cluster {
         Err(CliError::apply(format!(
             "cluster {} did not stop within {}",
             self.identity.id,
-            humantime::format_duration(deadline)
+            awhile::format_duration(deadline)
         ))
         .with_fix("check the service status and the PostgreSQL log"))
     }
@@ -311,7 +311,7 @@ impl Cluster {
         Err(CliError::apply(format!(
             "cluster {} is not answering after {}: {}",
             self.identity.id,
-            humantime::format_duration(deadline),
+            awhile::format_duration(deadline),
             last_error.unwrap_or_else(|| "no further detail".to_string())
         )))
     }
@@ -366,7 +366,7 @@ impl Cluster {
         Err(CliError::apply(format!(
             "cluster {} did not come back within {}: {}",
             self.identity.id,
-            humantime::format_duration(deadline),
+            awhile::format_duration(deadline),
             last_error.unwrap_or_else(|| "no further detail".to_string())
         ))
         .with_fix(format!(

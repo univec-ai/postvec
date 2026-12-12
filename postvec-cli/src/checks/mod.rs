@@ -297,7 +297,7 @@ impl Report {
 
 /// Now, as an RFC 3339 timestamp in UTC.
 pub fn timestamp_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    awhile::format_rfc3339_seconds(std::time::SystemTime::now()).to_string()
 }
 
 #[cfg(test)]
@@ -464,6 +464,6 @@ mod tests {
     fn timestamps_are_rfc3339_utc() {
         let now = timestamp_now();
         assert!(now.ends_with('Z'), "{now}");
-        assert!(chrono::DateTime::parse_from_rfc3339(&now).is_ok());
+        assert!(awhile::timestamp::parse(&now).is_ok());
     }
 }

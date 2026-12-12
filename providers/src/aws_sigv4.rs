@@ -3,7 +3,6 @@
 //! Canonical request -> string to sign -> signing key -> `Authorization`.
 
 use crate::EmbeddingError;
-use chrono::Utc;
 use hex::encode as hex_encode;
 use hmac::{Hmac, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS, NON_ALPHANUMERIC};
@@ -11,6 +10,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, Request, Url};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -32,6 +32,13 @@ fn header_value(field: &str, raw: &str) -> Result<HeaderValue, EmbeddingError> {
     })
 }
 
+fn signing_time(time: SystemTime) -> String {
+    // SigV4 uses UTC in the basic ISO 8601 format.
+    awhile::format_rfc3339_seconds(time)
+        .to_string()
+        .replace(['-', ':'], "")
+}
+
 /// Main function to sign a `reqwest::Request`. It modifies the request's headers in place.
 pub fn sign_request(
     request: &mut Request,
@@ -40,10 +47,8 @@ pub fn sign_request(
     region: &str,
     service: &str,
 ) -> Result<(), EmbeddingError> {
-    // --- Common variables ---
-    let now = Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
+    let amz_date = signing_time(SystemTime::now());
+    let date_stamp = &amz_date[..8];
 
     // The signing process needs to read the method, url, body, and original headers
     // before it can calculate the signature. After calculation, it modifies the headers.
@@ -67,10 +72,10 @@ pub fn sign_request(
 
     // --- Task 2: Create the String to Sign ---
     let string_to_sign =
-        create_string_to_sign(&amz_date, &date_stamp, region, service, &canonical_request);
+        create_string_to_sign(&amz_date, date_stamp, region, service, &canonical_request);
 
     // --- Task 3: Calculate the Signature ---
-    let signature = calculate_signature(&string_to_sign, &date_stamp, region, service, secret_key);
+    let signature = calculate_signature(&string_to_sign, date_stamp, region, service, secret_key);
 
     // --- Task 4: Add the Signature to the HTTP Request ---
     let authorization_header = format!(
@@ -271,6 +276,12 @@ fn calculate_signature(
 mod tests {
     use super::*;
     use reqwest::Client;
+
+    #[test]
+    fn signing_time_uses_utc_seconds() {
+        let when = awhile::timestamp::parse("2026-12-13T01:15:30.654321+03:00").unwrap();
+        assert_eq!(signing_time(when), "20261212T221530Z");
+    }
 
     /// SHA-256 of the empty string — the canonical hash AWS expects for an
     /// empty payload. Pinning it guards the `hash_payload` helper.

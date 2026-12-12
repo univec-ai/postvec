@@ -1258,7 +1258,7 @@ fn validate_structure(file: &ProviderFile) -> Result<(), String> {
             }
         }
         if let Some(added) = model.added.as_deref() {
-            if chrono::DateTime::parse_from_rfc3339(added).is_err() {
+            if awhile::timestamp::parse(added).is_err() {
                 return Err(format!(
                     "[[models]] {:?}: added {added:?} is not RFC 3339",
                     model.name

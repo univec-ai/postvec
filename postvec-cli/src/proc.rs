@@ -538,7 +538,7 @@ pub async fn run(cmd: &Cmd, timeout: Duration) -> Result<Output> {
                 return Err(CliError::apply(format!(
                     "{} did not finish within {} and was terminated",
                     cmd.display(),
-                    humantime::format_duration(timeout)
+                    awhile::format_duration(timeout)
                 )));
             }
         };

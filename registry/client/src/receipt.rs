@@ -400,7 +400,7 @@ fn hash_file(path: &Path) -> std::result::Result<String, String> {
 
 /// RFC 3339, seconds, UTC — what receipts and evidence record.
 pub fn timestamp_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    awhile::format_rfc3339_seconds(std::time::SystemTime::now()).to_string()
 }
 
 #[cfg(test)]

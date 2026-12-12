@@ -553,7 +553,7 @@ fn queue_pending(input: &DatabaseInput<'_>, scope: &str) -> CheckResult {
             .oldest_pending_s
             .map(|age| format!(
                 ", oldest {}",
-                humantime::format_duration(Duration::from_secs(age.max(0.0) as u64))
+                awhile::format_duration(Duration::from_secs(age.max(0.0) as u64))
             ))
             .unwrap_or_default()
     );

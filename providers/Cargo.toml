@@ -45,7 +45,7 @@ thiserror = "1"
 async-trait = "0.1"
 log = "0.4"
 # AWS Signature V4 (aws_sigv4.rs).
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+awhile = { workspace = true }
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"

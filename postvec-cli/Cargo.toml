@@ -32,10 +32,9 @@ registry-test-overrides = ["postvec-registry/registry-test-overrides"]
 # deliberately introduces no second PostgreSQL driver and no second TLS stack.
 anyhow = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+awhile = { workspace = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 hex = "0.4"
-humantime = "2"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Shared registry index schema: one implementation for the CLI and the

@@ -25,6 +25,9 @@ work under its own terms:
 - memberlist (MPL-2.0). The gossip implementation `postvec-server` uses for
   cluster membership. Linked unmodified; the MPL's obligations attach to that
   crate's own files, not to this repository's.
+- agnostic 0.9.0 (MIT OR Apache-2.0). The server uses a local copy with
+  adjusted feature selection. Source, license texts and patch details are
+  in postvec-server/patches/.
 - The Rust dependency tree, under the licenses its crates declare
   (`cargo license` in this repository enumerates them). The release pipeline's
   audit gate (packaging/postvec/scripts/audit.sh) runs against both lockfiles.

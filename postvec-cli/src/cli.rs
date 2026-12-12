@@ -982,7 +982,7 @@ pub enum TlsPolicy {
 }
 
 fn parse_duration(raw: &str) -> std::result::Result<Duration, String> {
-    humantime::parse_duration(raw).map_err(|e| format!("{e}"))
+    awhile::parse_duration(raw).map_err(|e| format!("{e}"))
 }
 
 /// Inference deployment mode, as selected on the command line. Mirrors
@@ -1155,6 +1155,13 @@ mod tests {
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("postvec").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn timeout_accepts_compound_and_fractional_durations() {
+        assert_eq!(parse_duration("1m 30s").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert!(parse_duration("-1s").is_err());
     }
 
     #[test]

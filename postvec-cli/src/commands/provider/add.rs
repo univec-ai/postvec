@@ -1470,7 +1470,7 @@ fn model_entry(model: &NewModel) -> toml::Value {
         entry.insert(
             "added".into(),
             toml::Value::String(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                awhile::format_rfc3339_micros(std::time::SystemTime::now()).to_string(),
             ),
         );
     }

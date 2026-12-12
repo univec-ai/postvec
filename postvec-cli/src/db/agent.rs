@@ -119,7 +119,7 @@ impl AgentClient {
         .map_err(|_| {
             CliError::apply(format!(
                 "database agent did not answer within {}",
-                humantime::format_duration(self.request_timeout)
+                awhile::format_duration(self.request_timeout)
             ))
         })??;
         if read == 0 {

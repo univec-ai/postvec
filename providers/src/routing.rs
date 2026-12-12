@@ -68,11 +68,14 @@ pub fn effective_priorities(routes: &[RouteInput<'_>]) -> Vec<Effective> {
     out
 }
 
-fn added_ord(added: Option<&str>) -> (bool, i64) {
-    match added.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
-        Some(dt) => (true, dt.timestamp_micros()),
-        None => (false, 0),
-    }
+fn added_ord(added: Option<&str>) -> Option<i128> {
+    let time = awhile::timestamp::parse(added?).ok()?;
+    // Preserve the microsecond tie-break boundary, including dates before 1970.
+    let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Some(nanos.div_euclid(1_000))
 }
 
 #[cfg(test)]
@@ -100,6 +103,17 @@ mod tests {
 
     fn by_name(out: &[Effective]) -> std::collections::BTreeMap<&str, u32> {
         out.iter().map(|e| (e.name.as_str(), e.priority)).collect()
+    }
+
+    #[test]
+    fn route_times_compare_instants_at_microsecond_precision() {
+        let stamp = |s| added_ord(Some(s)).unwrap();
+        assert_eq!(
+            stamp("2026-01-01T01:30:00.123456+01:30"),
+            stamp("2026-01-01T00:00:00.123456789Z")
+        );
+        assert_eq!(stamp("1969-12-31T23:59:59.999999999Z"), -1);
+        assert!(added_ord(Some("2026-01-01T00:00:00")).is_none());
     }
 
     #[test]

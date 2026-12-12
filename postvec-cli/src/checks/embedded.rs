@@ -489,7 +489,7 @@ fn cache_consistency(input: &EmbeddedInput<'_>) -> Option<CheckResult> {
                     .uptime
                     .map(|uptime| format!(
                         " (the cluster has been up {})",
-                        humantime::format_duration(Duration::from_secs(uptime.as_secs()))
+                        awhile::format_duration(Duration::from_secs(uptime.as_secs()))
                     ))
                     .unwrap_or_default()
             ),

@@ -314,7 +314,7 @@ async fn tcp_probe(address: &str, timeout: Duration) -> ListenerProbe {
         Err(_) => {
             probe.error = Some(format!(
                 "no answer within {}",
-                humantime::format_duration(timeout)
+                awhile::format_duration(timeout)
             ))
         }
     }

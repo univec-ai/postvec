@@ -79,7 +79,7 @@ async fn probe_grpc(endpoint: &GrpcEndpoint, timeout: Duration) -> GrpcProbe {
         Err(_) => {
             probe.resolve_error = Some(format!(
                 "name resolution did not finish within {}",
-                humantime::format_duration(timeout)
+                awhile::format_duration(timeout)
             ));
             probe.duration_ms = started.elapsed().as_millis() as u64;
             return probe;
@@ -106,7 +106,7 @@ async fn probe_grpc(endpoint: &GrpcEndpoint, timeout: Duration) -> GrpcProbe {
             Err(_) => {
                 last_error = Some(format!(
                     "{address}: no answer within {}",
-                    humantime::format_duration(timeout)
+                    awhile::format_duration(timeout)
                 ))
             }
         }

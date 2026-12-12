@@ -10,24 +10,6 @@
 #   decided_by = "<name>"
 #   review_by = "2026-12-31"
 
-accepted = []
-
-# hickory-proto, review by 2026-12-31: DoS code that is not compiled into a
-# shipped artifact. The unmaintained crates are informational and expire
-# 2027-06-30.
-
-[[accepted]]
-id = "RUSTSEC-2026-0118"
-reason = "hickory-proto reaches the lockfile only through agnostic-dns, an optional dependency of agnostic that memberlist does not activate: postvec-server takes memberlist with default-features = false, features = [\"tokio\", \"tcp\"], and agnostic resolves with features [default, net, std, tokio] — no dns. Verified against the build, not just the manifest: after `cargo check --workspace --all-targets`, target/debug/deps contains agnostic, agnostic_io, agnostic_lite and agnostic_net, and no agnostic_dns or hickory artifact. The built binary has zero hickory symbols (`nm -C target/debug/postvec-server | grep -c hickory` = 0, against 2515 for memberlist, which is linked); the only hickory strings in it are reqwest's builder names for its own hickory-dns feature, which is likewise off. No fixed version exists upstream for this advisory. Re-check if anyone enables a dns feature on memberlist or hickory-dns on reqwest, or if a new dependency pulls hickory-proto in directly."
-decided_by = "amorroxic"
-review_by = "2026-12-31"
-
-[[accepted]]
-id = "RUSTSEC-2026-0119"
-reason = "Same never-compiled hickory-proto entry as RUSTSEC-2026-0118. The fix (>= 0.26.1) is unreachable from here: agnostic-dns 0.4.0 requires hickory-proto ^0.25, and memberlist 0.8.5 — the newest release — pins agnostic ^0.9 which pins agnostic-dns ^0.4. agnostic-dns 0.6.0 exists but no upstream release consumes it. Revisit when memberlist bumps agnostic."
-decided_by = "amorroxic"
-review_by = "2026-12-31"
-
 [[accepted]]
 id = "RUSTSEC-2025-0119"
 reason = "number_prefix is unmaintained, not vulnerable. Path: number_prefix <- indicatif <- tokenizers <- engine <- postvec-server. It formats byte counts for a progress bar; no untrusted input reaches it and no fixed release exists because there is no defect to fix."

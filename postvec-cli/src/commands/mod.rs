@@ -18,7 +18,7 @@ use crate::facts::ServerFacts;
 use crate::output::Output;
 use crate::proc::{self, OsAccount};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Files-only engine root when no cluster on this host runs postvec:
 /// `POSTVEC_PATH`, else the packaged root when it exists.
@@ -409,12 +409,9 @@ impl Context {
 
     /// How long the cluster has been up, from the postmaster start time.
     pub fn uptime(&self) -> Option<Duration> {
-        parse_postmaster_time(&self.server.postmaster_start_time).and_then(|started| {
-            chrono::Utc::now()
-                .signed_duration_since(started)
-                .to_std()
-                .ok()
-        })
+        parse_postmaster_time(&self.server.postmaster_start_time)?
+            .elapsed()
+            .ok()
     }
 
     pub async fn close(self) {
@@ -473,17 +470,19 @@ pub enum IdentityProof {
 
 /// PostgreSQL renders `timestamptz` as `2026-07-30 10:00:00.123+00`, whose
 /// offset has no colon and whose fractional part is optional.
-fn parse_postmaster_time(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f%#z",
-        "%Y-%m-%d %H:%M:%S%.f%:z",
-        "%Y-%m-%d %H:%M:%S%.f",
-    ] {
-        if let Ok(parsed) = chrono::DateTime::parse_from_str(raw.trim(), format) {
-            return Some(parsed);
+fn parse_postmaster_time(raw: &str) -> Option<SystemTime> {
+    let raw = raw.trim();
+    // Normalize PostgreSQL's short offsets to RFC 3339.
+    let offset = raw.rfind(['+', '-'])?;
+    let timestamp = match &raw.as_bytes()[offset..] {
+        [_, _, _] => format!("{raw}:00"),
+        [_, b'0'..=b'9', b'0'..=b'9', _, _] => {
+            let (hours, minutes) = raw.split_at(offset + 3);
+            format!("{hours}:{minutes}")
         }
-    }
-    None
+        _ => return awhile::timestamp::parse(raw).ok(),
+    };
+    awhile::timestamp::parse(&timestamp).ok()
 }
 
 fn current_account_name() -> String {
@@ -774,6 +773,15 @@ mod tests {
         assert!(parse_postmaster_time("2026-07-30 10:00:00.123456+00").is_some());
         assert!(parse_postmaster_time("2026-07-30 10:00:00+00").is_some());
         assert!(parse_postmaster_time("2026-07-30 10:00:00+02:00").is_some());
+        let utc = parse_postmaster_time("2026-07-30 10:00:00+00").unwrap();
+        for local in [
+            "2026-07-30 08:00:00-02",
+            "2026-07-30 15:30:00+0530",
+            "2026-07-30 15:30:00+05:30",
+        ] {
+            assert_eq!(parse_postmaster_time(local), Some(utc));
+        }
+        assert!(parse_postmaster_time("2026-07-30 10:00:00").is_none());
         assert!(parse_postmaster_time("not a timestamp").is_none());
     }
 }
